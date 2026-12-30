@@ -1,16 +1,27 @@
-# rustbar v3.0
+# rustbar v3.1
 
-A lightweight, pure-Rust Windows 11 desktop suite — **all-in-one dynamic taskbar replacement, omni-launcher, power tools, folder stacks, desktop widget, colored window borders, and auto Game Mode HUD** — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** in a single **~725 KB** stripped binary (**~47 MB** steady-state RAM, **zero WebView2, zero Electron, zero `explorer.exe` DLL injection, and zero kernel drivers**).
+A lightweight, pure-Rust Windows 11 desktop suite — **Floating Glass Islands bar, all-in-one dynamic taskbar replacement, live CPU sparkline & RAM/Disk ring gauges, omni-launcher, power tools, folder stacks, desktop widget, colored window borders, and auto Game Mode HUD** — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** in a single **~762 KB** stripped binary (**~41 MB** steady-state Private RAM, **zero WebView2, zero Electron, zero `explorer.exe` DLL injection, and zero kernel drivers**).
 
-## Why rustbar v3.0?
+## What's New in v3.1
+
+- **True Floating Glass Islands (`Top Islands` & `Bottom Islands`):** Uses per-pixel alpha `WS_EX_LAYERED` Direct2D1 rendering (`UpdateLayeredWindow`) for **100% transparent gaps** between separated floating glass islands:
+  - **Telemetry Island:** Live 28-sample **CPU sparkline graph**, circular **RAM ring gauge**, and circular **Disk free-space ring gauge**.
+  - **Greeting Pill:** Dynamic time-of-day greeting (`Good morning/afternoon/evening, <user>`) with a glowing accent dot.
+  - **Center Icon-Only App Dock:** `⌘` Apps launcher, `📁` Folder Stacks, and crisp real cached app icons (`icon_only_apps` toggleable) with a glowing active-app indicator dot.
+  - **Controls & Clock Island:** Well-spaced live Network Speed (`↓ / ↑`), interactive Core Audio Volume pill (scroll-wheel ±5%, click mute), Battery %, Clock + Date, `Game`, and `⚙` Settings.
+- **6 Live-Switchable Bar Layouts:** `Top Islands`, `Bottom Islands`, `Top Pill`, `Top Slim`, `Bottom Dock`, and `Bottom Taskbar`.
+- **Opt-In AppBar Space Reservation (`SHAppBarMessage`):** Optionally reserve screen edge space in Settings so maximized windows never get covered (automatically unregistered in Game Mode and on exit).
+- **Quick Settings IPC (`--open-settings`):** Launch `rustbar.exe --open-settings` anytime to immediately focus the 6-tab Settings UI on an already-running instance.
+
+## Why rustbar?
 
 `rustbar` unifies the most loved Windows desktop utilities into one cohesive, ultra-fast native Rust binary:
 
-| Inspired By | What `rustbar v3.0` Delivers (Pure Rust, User-Space) |
+| Inspired By | What `rustbar v3.1` Delivers (Pure Rust, User-Space) |
 | :--- | :--- |
+| **Smooth / Windhawk** | **Floating Glass Islands** with true transparent gaps, live CPU sparkline, circular RAM/Disk ring gauges, real cached Direct2D1 app icons, 6 layouts, multi-monitor picker, opt-in AppBar space reservation, and opt-in native taskbar hiding — **zero `explorer.exe` DLL injection**. |
 | **TranslucentTB** | **Dynamic Bar Mode** — crystal-clear glass on an empty desktop, smoothly shifting to high-contrast frosted/solid when any window is maximized. |
-| **Smooth / Windhawk** | **All-in-One Bar & Taskbar** with real cached Direct2D1 app icons, 4 positions (`Top Pill`, `Top Slim`, `Bottom Dock`, `Bottom Taskbar`), multi-monitor picker, and opt-in native taskbar hiding — **zero `explorer.exe` DLL injection**. |
-| **TrafficMonitor** | **Live Network Speed (`↓ / ↑`)** + **CPU / RAM / Battery** chips via pure user-space `GetIfTable2` — **zero `WinRing0` kernel drivers**. |
+| **TrafficMonitor** | **Live Network Speed (`↓ / ↑`)** + **CPU / RAM / Disk / Battery** telemetry via pure user-space `GetIfTable2` & `GetDiskFreeSpaceExW` — **zero `WinRing0` kernel drivers**. |
 | **Cairo / Droptop** | **Pinned Folder Stacks** (`Downloads`, `Documents`, `Desktop`) with a clickable **Newest-First (Date) / A–Z** sort toggle. |
 | **Flow Launcher / Raycast** | **Sub-50ms Omni-Launcher (`Alt + Space`)** with fuzzy + frecency ranking, inline calculator & unit converter (`= 24 * 15`, `100 km to mi`, `0xff`), fast file search (`f <query>`, Everything `es.exe` or bounded fallback), and **in-memory Clipboard History** (`Ctrl + Shift + V`, 25 items, zero disk storage). |
 | **Microsoft PowerToys** | **Color Picker Loupe (`Ctrl + Shift + C`)**, **Always-on-Top Pin (`Ctrl + Win + T`)** with accent border highlight, and **Window Snap Zones (`Alt + Win + Arrows / C`)** with configurable gaps. |
@@ -30,11 +41,11 @@ A lightweight, pure-Rust Windows 11 desktop suite — **all-in-one dynamic taskb
 
 ## 6-Tab Visual Settings UI
 
-Open Settings from the bar (**`⚙ Settings`**), System Tray (**Settings...**), or Launcher (**`>settings`**). Every change previews live and auto-saves to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM):
+Open Settings from the bar (**`⚙`**), System Tray (**Settings...**), Launcher (**`>settings`**), or CLI (`rustbar.exe --open-settings`). Every change previews live and auto-saves to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM):
 
 1. **Appearance:** 6 theme presets, 9 accent swatches, Dynamic Bar Mode, Acrylic toggle, Corner Radius & Opacity steppers.
-2. **Bar & Taskbar:** 4 positions, Monitor picker, Bar Height & Margin steppers, opt-in **Hide Windows Taskbar**, Show Open Apps, Folder Stacks + Date sort, and **Run at Windows Startup** (`HKCU\...\Run`).
-3. **Modules & Widget:** Individual toggles for 24h Clock, Seconds, Date, CPU, RAM, Battery, Network Speed, Volume, Active Title, Desktop Widget, Widget Net row, and Window Borders.
+2. **Bar & Taskbar:** 6 layouts (`Top Islands`, `Bottom Islands`, `Top Pill`, `Top Slim`, `Bottom Dock`, `Bottom Taskbar`), Monitor picker, Bar Height & Margin steppers, **Reserve Space (AppBar)** toggle, **Icon-Only App Dock** toggle, opt-in **Hide Windows Taskbar**, Show Open Apps, Folder Stacks + Date sort, and **Run at Windows Startup** (`HKCU\...\Run`).
+3. **Modules & Widget:** Individual toggles for 24h Clock, Seconds, Date, CPU, RAM, **Disk Space Gauge**, **Greeting Pill**, Battery, Network Speed, Volume, Active Title, Desktop Widget, Widget Net row, and Window Borders.
 4. **Power Tools:** Toggles for Clipboard History, Color Picker, Always-on-Top Pin, Window Snap Zones, Snap Gap (`0–32px`), and quick-action buttons.
 5. **Game Mode:** Live toggle, **Auto-Detect Fullscreen Games**, 4 HUD corners, Hide Main Bar, High-Perf Power Boost, and individual HUD metric toggles.
 6. **Presets & Hotkeys:** 1-click **Export Preset to Clipboard**, **Import Preset from Clipboard**, **Reset All Defaults**, and active hotkey/exclusion overview.
@@ -48,14 +59,15 @@ Open Settings from the bar (**`⚙ Settings`**), System Tray (**Settings...**), 
 
 | Action | Shortcut / Control |
 | :--- | :--- |
-| **Quick Omni-Launcher** | `Alt + Space` (or click `⌘ Apps` on bar) |
+| **Quick Omni-Launcher** | `Alt + Space` (or click `⌘` on bar) |
 | **Clipboard History** | `Ctrl + Shift + V` (or `>clip` in Launcher) |
 | **Screen Color Picker** | `Ctrl + Shift + C` (or `>color` in Launcher) |
 | **Pin Window Always-on-Top** | `Ctrl + Win + T` (or `>top` in Launcher) |
 | **Snap Active Window** | `Alt + Win + Left / Right / Up / Down / C` |
 | **Toggle Game Mode + HUD** | `Alt + Shift + G` (or click `Game` on bar) |
+| **Open Visual Settings** | Click `⚙` on bar, Tray → **Settings...**, `>settings`, or `rustbar.exe --open-settings` |
 | **Adjust / Mute Volume** | Scroll wheel / click on Volume pill |
-| **Open Folder Stack** | Click `Files` on bar (toggle **Date / A–Z** inside flyout) |
+| **Open Folder Stack** | Click `📁` / `Files` on bar (toggle **Date / A–Z** inside flyout) |
 | **Inline Calculator & Units** | Type e.g. `24 * 15`, `= (10+5)^2`, `0xff`, `100 km to mi`, `72 f to c` in Launcher |
 | **Fast File Search** | Type `f <filename>` in Launcher |
 | **Launcher Commands** | `>settings`, `>theme`, `>pos`, `>clip`, `>color`, `>top`, `>snap left/right/center/max`, `>widget`, `>borders`, `>game`, `>export`, `>import`, `>quit` |
@@ -69,10 +81,10 @@ Compiles cleanly on **`stable-x86_64-pc-windows-gnu`** (MinGW-w64) and MSVC with
 git clone https://github.com/aMelonGod1/rustbar.git
 cd rustbar
 
-# Run all 26 unit tests
+# Run all 29 unit tests
 cargo test
 
-# Build optimized stripped release binary (~725 KB)
+# Build optimized stripped release binary (~762 KB)
 cargo build --release
 
 # Launch
@@ -83,7 +95,7 @@ cargo build --release
 
 - Runs 100% in **user space** via standard Win32 / Direct2D1 / DWM / Core Audio / IP Helper / PDH APIs.
 - **Zero Administrator privileges required**, **zero system file patching**, **zero `explorer.exe` DLL injection**, and **zero anti-cheat hooks**.
-- Exiting cleanly (Tray → **Exit** or `>quit`) automatically restores default window borders, unpins Always-on-Top windows, restores the native Windows taskbar if hidden, and restores your original Windows power plan.
+- Exiting cleanly (Tray → **Exit** or `>quit`) automatically restores default window borders, unpins Always-on-Top windows, unregisters AppBar space reservation, restores the native Windows taskbar if hidden, and restores your original Windows power plan.
 
 ## License
 

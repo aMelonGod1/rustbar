@@ -6,11 +6,15 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -379,6 +383,124 @@ impl TaskbarController {
 impl Drop for TaskbarController {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+/// Manages Win32 Desktop AppBar work-area reservation (`SHAppBarMessage`) so maximized
+/// windows sit cleanly below/above `rustbar` without getting covered. Always unregisters
+/// (`ABM_REMOVE`) on `Drop`.
+pub struct AppBarController {
+    registered_hwnd: Option<HWND>,
+    last_edge: Option<(bool, (i32, i32, i32, i32), i32)>,
+}
+
+impl Default for AppBarController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppBarController {
+    pub fn new() -> Self {
+        Self {
+            registered_hwnd: None,
+            last_edge: None,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        hwnd: HWND,
+        enabled: bool,
+        is_top: bool,
+        monitor_rect: (i32, i32, i32, i32),
+        height_px: i32,
+    ) {
+        if !enabled || hwnd.0.is_null() || height_px <= 0 {
+            self.unregister();
+            return;
+        }
+
+        if let Some(prev) = self.registered_hwnd {
+            if prev != hwnd {
+                self.unregister();
+            }
+        }
+
+        if self.registered_hwnd.is_none() {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                ..Default::default()
+            };
+            unsafe {
+                SHAppBarMessage(ABM_NEW, &mut abd);
+            }
+            self.registered_hwnd = Some(hwnd);
+            self.last_edge = None;
+        }
+
+        let desired = (is_top, monitor_rect, height_px);
+        if self.last_edge == Some(desired) {
+            return;
+        }
+
+        let (mon_l, mon_t, mon_r, mon_b) = monitor_rect;
+        let rc = if is_top {
+            RECT {
+                left: mon_l,
+                top: mon_t,
+                right: mon_r,
+                bottom: mon_t + height_px,
+            }
+        } else {
+            RECT {
+                left: mon_l,
+                top: mon_b - height_px,
+                right: mon_r,
+                bottom: mon_b,
+            }
+        };
+
+        let mut abd = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uEdge: if is_top { ABE_TOP } else { ABE_BOTTOM },
+            rc,
+            ..Default::default()
+        };
+
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            if is_top {
+                abd.rc.bottom = abd.rc.top + height_px;
+            } else {
+                abd.rc.top = abd.rc.bottom - height_px;
+            }
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+        }
+
+        self.last_edge = Some(desired);
+    }
+
+    pub fn unregister(&mut self) {
+        if let Some(hwnd) = self.registered_hwnd.take() {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                ..Default::default()
+            };
+            unsafe {
+                SHAppBarMessage(ABM_REMOVE, &mut abd);
+            }
+        }
+        self.last_edge = None;
+    }
+}
+
+impl Drop for AppBarController {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 

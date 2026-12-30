@@ -21,7 +21,7 @@ mod widget;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -42,11 +42,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, HMENU, MSG, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetForegroundWindow, GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, HMENU, MSG,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLIPBOARDUPDATE, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPED,
 };
 
 use crate::bar::{
@@ -61,11 +62,12 @@ use crate::bar::{
     CMD_TOGGLE_ENABLE_TOP, CMD_TOGGLE_FOLDERS, CMD_TOGGLE_FOLDER_SORT, CMD_TOGGLE_GAME_HIDE_BAR,
     CMD_TOGGLE_GAME_MODE, CMD_TOGGLE_GAME_POWER_BOOST, CMD_TOGGLE_HIDE_TASKBAR,
     CMD_TOGGLE_HUD_CPU, CMD_TOGGLE_HUD_ENABLED, CMD_TOGGLE_HUD_FPS, CMD_TOGGLE_HUD_GPU,
-    CMD_TOGGLE_HUD_RAM, CMD_TOGGLE_LAUNCHER, CMD_TOGGLE_MUTE, CMD_TOGGLE_RUN_AT_STARTUP,
-    CMD_TOGGLE_SHOW_ACTIVE_TITLE, CMD_TOGGLE_SHOW_APPS, CMD_TOGGLE_SHOW_BATTERY,
-    CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_FOLDERS, CMD_TOGGLE_SHOW_NETWORK,
-    CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET, CMD_TOGGLE_WIDGET_NET,
-    WM_APP_CMD,
+    CMD_TOGGLE_HUD_RAM, CMD_TOGGLE_ICON_ONLY_APPS, CMD_TOGGLE_LAUNCHER, CMD_TOGGLE_MUTE,
+    CMD_TOGGLE_RESERVE_SPACE, CMD_TOGGLE_RUN_AT_STARTUP, CMD_TOGGLE_SHOW_ACTIVE_TITLE,
+    CMD_TOGGLE_SHOW_APPS, CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE,
+    CMD_TOGGLE_SHOW_DISK, CMD_TOGGLE_SHOW_FOLDERS, CMD_TOGGLE_SHOW_GREETING,
+    CMD_TOGGLE_SHOW_NETWORK, CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET,
+    CMD_TOGGLE_WIDGET_NET, WM_APP_CMD,
 };
 use crate::borders::BorderManager;
 use crate::clipboard::ClipboardHistory;
@@ -80,7 +82,8 @@ use crate::powertools::{
 use crate::render::create_factory;
 use crate::settings::SettingsWindow;
 use crate::taskbar::{
-    activate_or_toggle_window, enumerate_open_windows, set_run_at_startup, TaskbarController,
+    activate_or_toggle_window, enumerate_open_windows, set_run_at_startup, AppBarController,
+    TaskbarController,
 };
 use crate::telemetry::{
     adjust_master_volume, enumerate_monitors, is_any_window_maximized, is_fullscreen_game_active,
@@ -108,6 +111,7 @@ const TIMER_AUTO_GAME: usize = 3;
 const WM_APP_FOREGROUND: u32 = WM_APP + 11;
 
 static CONTROLLER_HWND: AtomicIsize = AtomicIsize::new(0);
+static WM_OPEN_SETTINGS_IPC: AtomicU32 = AtomicU32::new(0);
 
 struct AppState {
     ctrl_hwnd: HWND,
@@ -119,6 +123,7 @@ struct AppState {
     power: PowerManager,
     borders: BorderManager,
     taskbar: TaskbarController,
+    appbar: AppBarController,
     clipboard: ClipboardHistory,
     always_on_top: AlwaysOnTopManager,
     bar: StatusBar,
@@ -192,6 +197,31 @@ impl AppState {
         }
     }
 
+    fn update_appbar(&mut self) {
+        let should_reserve =
+            self.config.reserve_bar_space && (!self.game_mode || !self.config.game_mode_hide_bar);
+        if !should_reserve {
+            self.appbar.unregister();
+            return;
+        }
+        let monitors = enumerate_monitors();
+        let mon = monitors
+            .get(self.config.target_monitor)
+            .or_else(|| monitors.first());
+        let rect = match mon {
+            Some(m) => (m.left, m.top, m.right, m.bottom),
+            None => (0, 0, 1920, 1080),
+        };
+        let height_px = self.bar.reserved_height_px(&self.config);
+        self.appbar.update(
+            self.bar.hwnd(),
+            true,
+            self.config.position.is_top(),
+            rect,
+            height_px,
+        );
+    }
+
     fn sync_config_everywhere(&mut self) {
         self.config.clamp_fields();
         let _ = self.config.save();
@@ -204,9 +234,11 @@ impl AppState {
         self.launcher.update_config(&self.config);
         self.folders.update_config(&self.config);
         self.settings.update(&self.config, self.game_mode);
+        self.update_appbar();
 
         if self.game_mode {
             if self.config.game_mode_hide_bar {
+                self.appbar.unregister();
                 self.bar.hide();
             } else {
                 self.bar.show();
@@ -256,6 +288,7 @@ impl AppState {
             }
             self.power.exit_game_mode();
             self.bar.show();
+            self.update_appbar();
             if self.config.widget_visible {
                 self.widget.show();
             }
@@ -283,6 +316,7 @@ impl AppState {
             };
 
             if self.config.game_mode_hide_bar {
+                self.appbar.unregister();
                 self.bar.hide();
             }
 
@@ -392,9 +426,10 @@ impl AppState {
                 if self.config.enable_window_snap {
                     let zone = Self::snap_zone_from_code(lparam);
                     let bar_reserve = (self.config.bar_height + self.config.bar_margin + 4) as i32;
-                    let (top_res, bot_res) = match self.config.position {
-                        BarPosition::TopPill | BarPosition::TopSlim => (bar_reserve, 0),
-                        BarPosition::BottomDock | BarPosition::BottomSlim => (0, bar_reserve),
+                    let (top_res, bot_res) = if self.config.position.is_top() {
+                        (bar_reserve, 0)
+                    } else {
+                        (0, bar_reserve)
                     };
                     if snap_foreground_window(zone, self.config.snap_gap as i32, top_res, bot_res)
                         .is_some()
@@ -531,6 +566,22 @@ impl AppState {
             }
             CMD_TOGGLE_SHOW_BATTERY => {
                 self.config.show_battery = !self.config.show_battery;
+                self.sync_config_everywhere();
+            }
+            CMD_TOGGLE_SHOW_DISK => {
+                self.config.show_disk = !self.config.show_disk;
+                self.sync_config_everywhere();
+            }
+            CMD_TOGGLE_SHOW_GREETING => {
+                self.config.show_greeting = !self.config.show_greeting;
+                self.sync_config_everywhere();
+            }
+            CMD_TOGGLE_ICON_ONLY_APPS => {
+                self.config.icon_only_apps = !self.config.icon_only_apps;
+                self.sync_config_everywhere();
+            }
+            CMD_TOGGLE_RESERVE_SPACE => {
+                self.config.reserve_bar_space = !self.config.reserve_bar_space;
                 self.sync_config_everywhere();
             }
             CMD_TOGGLE_SHOW_NETWORK => {
@@ -671,6 +722,7 @@ impl AppState {
     }
 
     fn cleanup(&mut self) {
+        self.appbar.unregister();
         self.picker.cancel();
         self.always_on_top.restore_all();
         self.taskbar.restore();
@@ -712,6 +764,19 @@ unsafe extern "system" fn controller_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ipc_msg = WM_OPEN_SETTINGS_IPC.load(Ordering::Relaxed);
+    if ipc_msg != 0 && msg == ipc_msg {
+        APP_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    app.settings.update(&app.config, app.game_mode);
+                    app.settings.show(&app.config);
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
     match msg {
         WM_CLIPBOARDUPDATE => {
             APP_STATE.with(|cell| {
@@ -855,8 +920,21 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        let open_settings_arg = std::env::args().any(|a| a == "--open-settings");
+        let ipc_msg = RegisterWindowMessageW(w!("RustbarOpenSettingsMsg"));
+        WM_OPEN_SETTINGS_IPC.store(ipc_msg, Ordering::Relaxed);
+
         let mutex = CreateMutexW(None, true, w!("Local\\RustbarSingleInstanceMutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if open_settings_arg && ipc_msg != 0 {
+                if let Ok(existing) =
+                    FindWindowW(w!("RustbarControllerClass"), w!("rustbar-controller"))
+                {
+                    if !existing.0.is_null() {
+                        let _ = PostMessageW(existing, ipc_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
             if let Ok(h) = mutex {
                 let _ = CloseHandle(h);
             }
@@ -1042,6 +1120,7 @@ fn main() {
                 power,
                 borders,
                 taskbar,
+                appbar: AppBarController::new(),
                 clipboard,
                 always_on_top,
                 bar,
@@ -1054,7 +1133,12 @@ fn main() {
                 picker,
                 tray,
             };
+            app.update_appbar();
             app.tick_normal();
+            if open_settings_arg {
+                app.settings.update(&app.config, app.game_mode);
+                app.settings.show(&app.config);
+            }
             *cell.borrow_mut() = Some(app);
         });
 

@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -18,6 +19,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
@@ -27,7 +29,9 @@ use windows::Win32::System::Performance::{
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows::Win32::System::Threading::{
     GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -54,6 +58,9 @@ pub struct SystemStats {
     pub net_up_bps: u64,
     pub volume_percent: Option<u8>,
     pub volume_muted: bool,
+    pub cpu_history: Vec<f32>,
+    pub disk_free_gb: f32,
+    pub disk_used_percent: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +97,66 @@ pub fn format_net_rate(bps: u64) -> String {
         let _ = KB;
         format!("{:.1}G", bps as f64 / GB)
     }
+}
+
+/// Returns a time-of-day greeting for the current Windows user
+/// (e.g. `"Good morning, Alex"`).
+pub fn time_of_day_greeting() -> String {
+    let st = unsafe { GetLocalTime() };
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    format_greeting(st.wHour, &user)
+}
+
+pub(crate) fn format_greeting(hour: u16, user: &str) -> String {
+    let salutation = match hour {
+        5..=11 => "Good morning",
+        12..=16 => "Good afternoon",
+        17..=21 => "Good evening",
+        _ => "Good night",
+    };
+    let trimmed = user.trim();
+    if trimmed.is_empty() {
+        salutation.to_string()
+    } else {
+        format!("{salutation}, {trimmed}")
+    }
+}
+
+const CPU_HISTORY_CAP: usize = 28;
+const DISK_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(crate) fn push_cpu_sample(history: &mut VecDeque<f32>, sample: f32) {
+    let clamped = if sample.is_finite() {
+        sample.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if history.len() >= CPU_HISTORY_CAP {
+        history.pop_front();
+    }
+    history.push_back(clamped);
+}
+
+fn read_disk_c_stats() -> (f32, f32) {
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w!("C:\\"),
+            Some(&mut free_avail),
+            Some(&mut total_bytes),
+            None,
+        )
+    }
+    .is_ok();
+    if !ok || total_bytes == 0 {
+        return (0.0, 0.0);
+    }
+    const GB: f32 = 1024.0 * 1024.0 * 1024.0;
+    let free_gb = free_avail as f32 / GB;
+    let used_bytes = total_bytes.saturating_sub(free_avail);
+    let used_pct = ((used_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    (free_gb, used_pct)
 }
 
 // --- Pure User-Space Network Speed Tracker (iphlpapi GetIfTable2) ---
@@ -787,6 +854,10 @@ pub struct TelemetryCollector {
     pdh: Option<PdhGpuMonitor>,
     fps_tracker: DwmFpsTracker,
     net_tracker: NetSpeedTracker,
+    cpu_history: VecDeque<f32>,
+    last_disk_poll: Option<Instant>,
+    cached_disk_free_gb: f32,
+    cached_disk_used_percent: f32,
 }
 
 impl Default for TelemetryCollector {
@@ -808,6 +879,10 @@ impl TelemetryCollector {
             pdh: None,
             fps_tracker: DwmFpsTracker::new(),
             net_tracker: NetSpeedTracker::new(),
+            cpu_history: VecDeque::with_capacity(CPU_HISTORY_CAP),
+            last_disk_poll: None,
+            cached_disk_free_gb: 0.0,
+            cached_disk_used_percent: 0.0,
         };
         // Establish initial CPU time baseline so the first sample_basic has a real delta.
         let _ = collector.read_cpu_percent();
@@ -816,6 +891,7 @@ impl TelemetryCollector {
 
     pub fn sample_basic(&mut self) -> SystemStats {
         let cpu_percent = self.read_cpu_percent();
+        push_cpu_sample(&mut self.cpu_history, cpu_percent);
         let (ram_used_gb, ram_total_gb, ram_percent) = read_memory();
         let (battery_percent, battery_charging) = read_battery();
         let active_title = read_active_window_title();
@@ -824,6 +900,7 @@ impl TelemetryCollector {
             Some((pct, muted)) => (Some(pct), muted),
             None => (None, false),
         };
+        let (disk_free_gb, disk_used_percent) = self.read_disk_cached();
 
         SystemStats {
             cpu_percent,
@@ -840,7 +917,25 @@ impl TelemetryCollector {
             net_up_bps,
             volume_percent,
             volume_muted,
+            cpu_history: self.cpu_history.iter().copied().collect(),
+            disk_free_gb,
+            disk_used_percent,
         }
+    }
+
+    fn read_disk_cached(&mut self) -> (f32, f32) {
+        let now = Instant::now();
+        let should_poll = match self.last_disk_poll {
+            None => true,
+            Some(prev) => now.duration_since(prev) >= DISK_POLL_INTERVAL,
+        };
+        if should_poll {
+            let (free_gb, used_pct) = read_disk_c_stats();
+            self.cached_disk_free_gb = free_gb;
+            self.cached_disk_used_percent = used_pct;
+            self.last_disk_poll = Some(now);
+        }
+        (self.cached_disk_free_gb, self.cached_disk_used_percent)
     }
 
     pub fn sample_gaming(&mut self) -> SystemStats {
@@ -1001,5 +1096,26 @@ mod tests {
         assert!(!is_rect_fullscreen(200, 150, 1400, 900, 0, 0, 1920, 1200));
         // Degenerate zero-size rect
         assert!(!is_rect_fullscreen(0, 0, 0, 0, 0, 0, 1920, 1200));
+    }
+
+    #[test]
+    fn cpu_history_caps_at_28_samples() {
+        let mut history = VecDeque::new();
+        for i in 0..40 {
+            push_cpu_sample(&mut history, i as f32 * 3.0);
+        }
+        assert_eq!(history.len(), 28);
+        // Oldest remaining sample should be i=12 -> 36.0; newest i=39 -> clamped 100.0
+        assert_eq!(history.front().copied(), Some(36.0));
+        assert_eq!(history.back().copied(), Some(100.0));
+    }
+
+    #[test]
+    fn format_greeting_by_hour_works() {
+        assert_eq!(format_greeting(8, "Alex"), "Good morning, Alex");
+        assert_eq!(format_greeting(14, "Alex"), "Good afternoon, Alex");
+        assert_eq!(format_greeting(19, "Alex"), "Good evening, Alex");
+        assert_eq!(format_greeting(23, "Alex"), "Good night, Alex");
+        assert_eq!(format_greeting(2, "  "), "Good night");
     }
 }

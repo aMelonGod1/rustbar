@@ -73,6 +73,8 @@ impl ThemeKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BarPosition {
+    TopIslands,
+    BottomIslands,
     TopPill,
     TopSlim,
     BottomDock,
@@ -81,12 +83,14 @@ pub enum BarPosition {
 
 impl Default for BarPosition {
     fn default() -> Self {
-        Self::TopPill
+        Self::TopIslands
     }
 }
 
 impl BarPosition {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
+        Self::TopIslands,
+        Self::BottomIslands,
         Self::TopPill,
         Self::TopSlim,
         Self::BottomDock,
@@ -95,20 +99,32 @@ impl BarPosition {
 
     pub const fn next(self) -> Self {
         match self {
+            Self::TopIslands => Self::BottomIslands,
+            Self::BottomIslands => Self::TopPill,
             Self::TopPill => Self::TopSlim,
             Self::TopSlim => Self::BottomDock,
             Self::BottomDock => Self::BottomSlim,
-            Self::BottomSlim => Self::TopPill,
+            Self::BottomSlim => Self::TopIslands,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::TopIslands => "Top Islands",
+            Self::BottomIslands => "Bottom Islands",
             Self::TopPill => "Top Pill",
             Self::TopSlim => "Top Slim",
             Self::BottomDock => "Bottom Dock",
             Self::BottomSlim => "Bottom Taskbar",
         }
+    }
+
+    pub const fn is_islands(self) -> bool {
+        matches!(self, Self::TopIslands | Self::BottomIslands)
+    }
+
+    pub const fn is_top(self) -> bool {
+        matches!(self, Self::TopIslands | Self::TopPill | Self::TopSlim)
     }
 
     pub fn from_str_loose(s: &str) -> Option<Self> {
@@ -120,6 +136,8 @@ impl BarPosition {
             .collect();
 
         match normalized.as_str() {
+            "islands" | "topislands" | "smooth" => Some(Self::TopIslands),
+            "bottomislands" | "botislands" => Some(Self::BottomIslands),
             "pill" | "toppill" | "floating" => Some(Self::TopPill),
             "slim" | "topslim" | "top" | "bar" => Some(Self::TopSlim),
             "bottom" | "dock" | "bottomdock" => Some(Self::BottomDock),
@@ -294,10 +312,16 @@ pub struct AppConfig {
     // Taskbar & Modules
     #[serde(default = "default_false")]
     pub hide_windows_taskbar: bool,
+    #[serde(default = "default_false")]
+    pub reserve_bar_space: bool,
     #[serde(default = "default_true")]
     pub show_apps: bool,
+    #[serde(default = "default_true")]
+    pub icon_only_apps: bool,
     #[serde(default = "default_false")]
     pub show_active_title: bool,
+    #[serde(default = "default_true")]
+    pub show_greeting: bool,
     #[serde(default = "default_false")]
     pub clock_24h: bool,
     #[serde(default = "default_false")]
@@ -308,6 +332,8 @@ pub struct AppConfig {
     pub show_cpu: bool,
     #[serde(default = "default_true")]
     pub show_ram: bool,
+    #[serde(default = "default_true")]
+    pub show_disk: bool,
     #[serde(default = "default_true")]
     pub show_battery: bool,
     #[serde(default = "default_true")]
@@ -374,7 +400,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeKind::FrostedGlass,
-            position: BarPosition::TopPill,
+            position: BarPosition::TopIslands,
             bar_height: default_bar_height(),
             bar_margin: default_bar_margin(),
             corner_radius: default_corner_radius(),
@@ -388,13 +414,17 @@ impl Default for AppConfig {
             border_exclusions: default_border_exclusions(),
 
             hide_windows_taskbar: false,
+            reserve_bar_space: false,
             show_apps: true,
+            icon_only_apps: true,
             show_active_title: false,
+            show_greeting: true,
             clock_24h: false,
             show_clock_seconds: false,
             show_date: true,
             show_cpu: true,
             show_ram: true,
+            show_disk: true,
             show_battery: true,
             show_network: true,
             show_volume: true,
@@ -439,7 +469,7 @@ impl AppConfig {
         self.snap_gap = self.snap_gap.clamp(0, 32);
     }
 
-    /// Resets all configuration fields back to v3.0 defaults.
+    /// Resets all configuration fields back to v3.1 defaults.
     pub fn reset_defaults(&mut self) {
         *self = Self::default();
     }
@@ -457,8 +487,8 @@ impl AppConfig {
         if cleaned.is_empty() {
             return Err("Preset JSON is empty".to_string());
         }
-        let mut parsed =
-            serde_json::from_str::<Self>(cleaned).map_err(|e| format!("Invalid preset JSON: {e}"))?;
+        let mut parsed = serde_json::from_str::<Self>(cleaned)
+            .map_err(|e| format!("Invalid preset JSON: {e}"))?;
         parsed.clamp_fields();
         *self = parsed;
         Ok(())
@@ -514,7 +544,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_v2_json_deserializes_with_v3_defaults() {
+    fn legacy_v2_and_v30_json_deserializes_with_v31_defaults() {
         let legacy = r#"{
             "theme": "TerminalCyber",
             "position": "BottomSlim",
@@ -530,18 +560,41 @@ mod tests {
         assert_eq!(cfg.position, BarPosition::BottomSlim);
         assert_eq!(cfg.bar_height, 44);
         assert!(!cfg.widget_visible);
-        // Verify v3.0 defaults filled in cleanly
+        // Verify v3.0 & v3.1 defaults filled in cleanly
         assert!(cfg.dynamic_bar_mode);
         assert_eq!(cfg.target_monitor, 0);
         assert!(cfg.show_network);
         assert!(cfg.show_volume);
         assert!(cfg.show_folders);
+        assert!(cfg.show_disk);
+        assert!(cfg.show_greeting);
+        assert!(cfg.icon_only_apps);
+        assert!(!cfg.reserve_bar_space);
         assert_eq!(cfg.pinned_folders, vec!["Downloads", "Documents", "Desktop"]);
         assert!(cfg.folder_sort_by_date);
         assert!(cfg.auto_game_mode);
         assert_eq!(cfg.snap_gap, 8);
         assert_eq!(cfg.hotkey_launcher, "Alt+Space");
         assert_eq!(cfg.hotkey_clipboard, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn bar_position_v31_islands_variants() {
+        assert_eq!(BarPosition::ALL.len(), 6);
+        assert!(BarPosition::TopIslands.is_islands());
+        assert!(BarPosition::TopIslands.is_top());
+        assert!(BarPosition::BottomIslands.is_islands());
+        assert!(!BarPosition::BottomIslands.is_top());
+        assert!(!BarPosition::TopPill.is_islands());
+        assert_eq!(
+            BarPosition::from_str_loose("top islands"),
+            Some(BarPosition::TopIslands)
+        );
+        assert_eq!(
+            BarPosition::from_str_loose("bottomislands"),
+            Some(BarPosition::BottomIslands)
+        );
+        assert_eq!(BarPosition::BottomSlim.next(), BarPosition::TopIslands);
     }
 
     #[test]
@@ -566,13 +619,17 @@ mod tests {
     fn preset_export_import_round_trip() {
         let mut orig = AppConfig::default();
         orig.theme = ThemeKind::CatppuccinMocha;
+        orig.position = BarPosition::BottomIslands;
         orig.custom_accent = Some("#cba6f7".to_string());
         orig.snap_gap = 12;
+        orig.reserve_bar_space = true;
         orig.widget_note = "Deep Work".to_string();
 
         let json = orig.export_preset_json();
         let mut target = AppConfig::default();
-        target.import_preset_json(&json).expect("preset import should succeed");
+        target
+            .import_preset_json(&json)
+            .expect("preset import should succeed");
         assert_eq!(target, orig);
 
         target.reset_defaults();
@@ -589,9 +646,18 @@ mod tests {
     #[test]
     fn theme_kind_all_and_loose_parse() {
         assert_eq!(ThemeKind::ALL.len(), 6);
-        assert_eq!(ThemeKind::from_str_loose("catppuccin"), Some(ThemeKind::CatppuccinMocha));
-        assert_eq!(ThemeKind::from_str_loose("mocha"), Some(ThemeKind::CatppuccinMocha));
-        assert_eq!(ThemeKind::from_str_loose("tokyo night"), Some(ThemeKind::TokyoNight));
+        assert_eq!(
+            ThemeKind::from_str_loose("catppuccin"),
+            Some(ThemeKind::CatppuccinMocha)
+        );
+        assert_eq!(
+            ThemeKind::from_str_loose("mocha"),
+            Some(ThemeKind::CatppuccinMocha)
+        );
+        assert_eq!(
+            ThemeKind::from_str_loose("tokyo night"),
+            Some(ThemeKind::TokyoNight)
+        );
         assert_eq!(ThemeKind::TokyoNight.next(), ThemeKind::FrostedGlass);
     }
 }

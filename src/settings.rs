@@ -27,9 +27,10 @@ use crate::bar::{
     CMD_TOGGLE_GAME_POWER_BOOST, CMD_TOGGLE_HIDE_TASKBAR, CMD_TOGGLE_HUD_CPU,
     CMD_TOGGLE_HUD_ENABLED, CMD_TOGGLE_HUD_FPS, CMD_TOGGLE_HUD_GPU, CMD_TOGGLE_HUD_RAM,
     CMD_TOGGLE_RUN_AT_STARTUP, CMD_TOGGLE_SHOW_ACTIVE_TITLE, CMD_TOGGLE_SHOW_APPS,
-    CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_FOLDERS,
-    CMD_TOGGLE_SHOW_NETWORK, CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET,
-    CMD_TOGGLE_WIDGET_NET, WM_APP_CMD,
+    CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_DISK,
+    CMD_TOGGLE_SHOW_FOLDERS, CMD_TOGGLE_SHOW_GREETING, CMD_TOGGLE_SHOW_NETWORK,
+    CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET, CMD_TOGGLE_WIDGET_NET,
+    CMD_TOGGLE_ICON_ONLY_APPS, CMD_TOGGLE_RESERVE_SPACE, WM_APP_CMD,
 };
 use crate::config::{AppConfig, BarPosition, HudCorner, ThemeKind};
 use crate::render::{
@@ -443,7 +444,7 @@ fn paint_settings(inner: &mut SettingsInner) {
     // --- HEADER ---
     surface.fill_rounded_rect(pad, 15.0 * s, 6.0 * s, 18.0 * s, 3.0 * s, theme.accent);
     surface.draw_text(
-        "rustbar v3.0 Settings",
+        "rustbar v3.1 Settings",
         pad + 14.0 * s,
         8.0 * s,
         260.0 * s,
@@ -714,23 +715,27 @@ fn paint_settings(inner: &mut SettingsInner) {
         }
 
         SettingsTab::BarTaskbar => {
-            surface.draw_section_header("Bar Position & Monitor", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
-            y += 26.0 * s;
+            surface.draw_section_header("6 Bar Layouts & Target Display", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 24.0 * s;
 
-            let btn_gap = 8.0 * s;
-            let btn_w = (content_w - btn_gap * 3.0) / 4.0;
-            let btn_h = 32.0 * s;
+            // 3x2 grid for 6 layouts (Top Islands, Bottom Islands, Top Pill, Top Slim, Bottom Dock, Bottom Taskbar)
+            let btn_gap = 7.0 * s;
+            let btn_w = (content_w - btn_gap * 2.0) / 3.0;
+            let btn_h = 30.0 * s;
             for (idx, pos) in BarPosition::ALL.iter().enumerate() {
-                let bx = pad + (idx as f32) * (btn_w + btn_gap);
+                let col = idx % 3;
+                let row = idx / 3;
+                let bx = pad + (col as f32) * (btn_w + btn_gap);
+                let by = y + (row as f32) * (btn_h + 6.0 * s);
                 let id = next_id;
                 next_id += 1;
                 local_hits.push((
-                    HitRect::new(id, bx, y, btn_w, btn_h),
+                    HitRect::new(id, bx, by, btn_w, btn_h),
                     HitAction::Command(CMD_SET_POSITION, idx as isize),
                 ));
                 surface.draw_pill_button(
                     bx,
-                    y,
+                    by,
                     btn_w,
                     btn_h,
                     pos.label(),
@@ -740,7 +745,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                     11.5 * s,
                 );
             }
-            y += btn_h + 10.0 * s;
+            y += btn_h * 2.0 + 14.0 * s;
 
             // Monitor Picker row
             let monitors = enumerate_monitors();
@@ -754,23 +759,24 @@ fn paint_settings(inner: &mut SettingsInner) {
             let mon_id = next_id;
             next_id += 1;
             local_hits.push((
-                HitRect::new(mon_id, pad, y, content_w, 34.0 * s),
+                HitRect::new(mon_id, pad, y, content_w, 30.0 * s),
                 HitAction::Command(CMD_CYCLE_MONITOR, 0),
             ));
             surface.draw_pill_button(
                 pad,
                 y,
                 content_w,
-                34.0 * s,
+                30.0 * s,
                 &mon_label,
                 false,
                 hovered_id == Some(mon_id),
                 &theme,
-                11.5 * s,
+                11.0 * s,
             );
-            y += 34.0 * s + 10.0 * s;
+            y += 30.0 * s + 8.0 * s;
 
             let half_w = (content_w - 8.0 * s) * 0.5;
+            let c_row = 35.0 * s;
             draw_stepper_row(
                 surface,
                 &mut local_hits,
@@ -779,7 +785,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad,
                 y,
                 half_w,
-                row_h,
+                c_row,
                 s,
                 "Bar Height",
                 &format!("{} px", inner.config.bar_height),
@@ -796,7 +802,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad + half_w + 8.0 * s,
                 y,
                 half_w,
-                row_h,
+                c_row,
                 s,
                 "Margin",
                 &format!("{} px", inner.config.bar_margin),
@@ -805,25 +811,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                 2,
                 &theme,
             );
-            y += row_h + row_gap;
-
-            draw_toggle_row(
-                surface,
-                &mut local_hits,
-                &mut next_id,
-                hovered_id,
-                pad,
-                y,
-                content_w,
-                44.0 * s,
-                s,
-                "Hide Windows Taskbar (All-in-One Replacement)",
-                Some("Automatically restored on exit so native taskbar is never stuck"),
-                inner.config.hide_windows_taskbar,
-                CMD_TOGGLE_HIDE_TASKBAR,
-                &theme,
-            );
-            y += 44.0 * s + row_gap;
+            y += c_row + 6.0 * s;
 
             draw_toggle_row(
                 surface,
@@ -833,7 +821,41 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad,
                 y,
                 half_w,
-                row_h,
+                c_row,
+                s,
+                "Hide Win Taskbar",
+                None,
+                inner.config.hide_windows_taskbar,
+                CMD_TOGGLE_HIDE_TASKBAR,
+                &theme,
+            );
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad + half_w + 8.0 * s,
+                y,
+                half_w,
+                c_row,
+                s,
+                "Reserve Space (AppBar)",
+                None,
+                inner.config.reserve_bar_space,
+                CMD_TOGGLE_RESERVE_SPACE,
+                &theme,
+            );
+            y += c_row + 6.0 * s;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                half_w,
+                c_row,
                 s,
                 "Show Open Apps",
                 None,
@@ -849,15 +871,15 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad + half_w + 8.0 * s,
                 y,
                 half_w,
-                row_h,
+                c_row,
                 s,
-                "Show Folder Stacks",
+                "Icon-Only App Dock",
                 None,
-                inner.config.show_folders,
-                CMD_TOGGLE_SHOW_FOLDERS,
+                inner.config.icon_only_apps,
+                CMD_TOGGLE_ICON_ONLY_APPS,
                 &theme,
             );
-            y += row_h + row_gap;
+            y += c_row + 6.0 * s;
 
             draw_toggle_row(
                 surface,
@@ -867,12 +889,12 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad,
                 y,
                 half_w,
-                row_h,
+                c_row,
                 s,
-                "Sort Folders by Date",
+                "Show Folder Stacks",
                 None,
-                inner.config.folder_sort_by_date,
-                CMD_TOGGLE_FOLDER_SORT,
+                inner.config.show_folders,
+                CMD_TOGGLE_SHOW_FOLDERS,
                 &theme,
             );
             draw_toggle_row(
@@ -883,9 +905,27 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad + half_w + 8.0 * s,
                 y,
                 half_w,
-                row_h,
+                c_row,
                 s,
-                "Run at Startup",
+                "Sort Folders by Date",
+                None,
+                inner.config.folder_sort_by_date,
+                CMD_TOGGLE_FOLDER_SORT,
+                &theme,
+            );
+            y += c_row + 6.0 * s;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                c_row,
+                s,
+                "Run at Windows Startup",
                 None,
                 inner.config.run_at_startup,
                 CMD_TOGGLE_RUN_AT_STARTUP,
@@ -894,15 +934,17 @@ fn paint_settings(inner: &mut SettingsInner) {
         }
 
         SettingsTab::ModulesWidget => {
-            surface.draw_section_header("Bar Modules, Widget & Window Borders", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
-            y += 26.0 * s;
+            surface.draw_section_header("Bar Modules, Gauges, Widget & Borders", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 24.0 * s;
 
-            let items: [(&str, bool, usize); 12] = [
+            let items: [(&str, bool, usize); 14] = [
                 ("24-Hour Clock", inner.config.clock_24h, CMD_TOGGLE_CLOCK_24H),
                 ("Clock Seconds", inner.config.show_clock_seconds, CMD_TOGGLE_CLOCK_SECONDS),
                 ("Show Date", inner.config.show_date, CMD_TOGGLE_SHOW_DATE),
-                ("CPU Usage", inner.config.show_cpu, CMD_TOGGLE_SHOW_CPU),
-                ("RAM Usage", inner.config.show_ram, CMD_TOGGLE_SHOW_RAM),
+                ("CPU Sparkline", inner.config.show_cpu, CMD_TOGGLE_SHOW_CPU),
+                ("RAM Ring Gauge", inner.config.show_ram, CMD_TOGGLE_SHOW_RAM),
+                ("Disk Space Gauge", inner.config.show_disk, CMD_TOGGLE_SHOW_DISK),
+                ("Greeting Pill", inner.config.show_greeting, CMD_TOGGLE_SHOW_GREETING),
                 ("Battery Chip", inner.config.show_battery, CMD_TOGGLE_SHOW_BATTERY),
                 ("Network Speed (↓/↑)", inner.config.show_network, CMD_TOGGLE_SHOW_NETWORK),
                 ("Volume Control", inner.config.show_volume, CMD_TOGGLE_SHOW_VOLUME),
@@ -912,8 +954,8 @@ fn paint_settings(inner: &mut SettingsInner) {
                 ("Win11 Window Borders", inner.config.borders_enabled, CMD_TOGGLE_BORDERS),
             ];
             let half_w = (content_w - 8.0 * s) * 0.5;
-            let m_h = 38.0 * s;
-            let m_gap = 7.0 * s;
+            let m_h = 33.0 * s;
+            let m_gap = 6.0 * s;
             for (idx, (label, on, cmd)) in items.iter().enumerate() {
                 let col = idx % 2;
                 let row = idx / 2;

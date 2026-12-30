@@ -246,9 +246,9 @@ fn compute_flyout_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
 
     let x = (left + (18.0 * scale).round() as i32).min(right - w - gap);
     let y = match config.position {
-        BarPosition::TopPill => top + margin + bar_h + gap,
+        BarPosition::TopIslands | BarPosition::TopPill => top + margin + bar_h + gap,
         BarPosition::TopSlim => top + bar_h + gap,
-        BarPosition::BottomDock => {
+        BarPosition::BottomIslands | BarPosition::BottomDock => {
             let anchor = if config.hide_windows_taskbar { bottom } else { work_bottom };
             anchor - margin - bar_h - gap - h
         }
@@ -739,9 +739,10 @@ fn compute_toast_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
     let w = (340.0 * scale).round() as i32;
     let h = (38.0 * scale).round() as i32;
     let x = left + ((right - left) - w) / 2;
-    let y = match config.position {
-        BarPosition::TopPill | BarPosition::TopSlim => work_bottom - h - (24.0 * scale).round() as i32,
-        BarPosition::BottomDock | BarPosition::BottomSlim => top + (24.0 * scale).round() as i32,
+    let y = if config.position.is_top() {
+        work_bottom - h - (24.0 * scale).round() as i32
+    } else {
+        top + (24.0 * scale).round() as i32
     };
     (x, y, w, h)
 }
