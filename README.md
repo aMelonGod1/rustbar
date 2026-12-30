@@ -1,25 +1,27 @@
-# rustbar v3.1
+# rustbar v3.2
 
-A lightweight, pure-Rust Windows 11 desktop suite — **Floating Glass Islands bar, all-in-one dynamic taskbar replacement, live CPU sparkline & RAM/Disk ring gauges, omni-launcher, power tools, folder stacks, desktop widget, colored window borders, and auto Game Mode HUD** — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** in a single **~762 KB** stripped binary (**~41 MB** steady-state Private RAM, **zero WebView2, zero Electron, zero `explorer.exe` DLL injection, and zero kernel drivers**).
+A lightweight, pure-Rust Windows 11 desktop suite — **non-blocking Floating Glass Capsules, custom Direct2D1 vector icons, live CPU sparkline & RAM/Disk ring gauges, omni-launcher, power tools, folder stacks, desktop widget, colored window borders, and auto Game Mode HUD** — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** in a single **~768 KB** stripped binary (**~41.6 MB** steady-state Private RAM, **zero WebView2, zero Electron, zero `explorer.exe` DLL injection, and zero kernel drivers**).
 
-## What's New in v3.1
+## What's New in v3.2
 
-- **True Floating Glass Islands (`Top Islands` & `Bottom Islands`):** Uses per-pixel alpha `WS_EX_LAYERED` Direct2D1 rendering (`UpdateLayeredWindow`) for **100% transparent gaps** between separated floating glass islands:
-  - **Telemetry Island:** Live 28-sample **CPU sparkline graph**, circular **RAM ring gauge**, and circular **Disk free-space ring gauge**.
-  - **Greeting Pill:** Dynamic time-of-day greeting (`Good morning/afternoon/evening, <user>`) with a glowing accent dot.
-  - **Center Icon-Only App Dock:** `⌘` Apps launcher, `📁` Folder Stacks, and crisp real cached app icons (`icon_only_apps` toggleable) with a glowing active-app indicator dot.
-  - **Controls & Clock Island:** Well-spaced live Network Speed (`↓ / ↑`), interactive Core Audio Volume pill (scroll-wheel ±5%, click mute), Battery %, Clock + Date, `Game`, and `⚙` Settings.
-- **6 Live-Switchable Bar Layouts:** `Top Islands`, `Bottom Islands`, `Top Pill`, `Top Slim`, `Bottom Dock`, and `Bottom Taskbar`.
-- **Opt-In AppBar Space Reservation (`SHAppBarMessage`):** Optionally reserve screen edge space in Settings so maximized windows never get covered (automatically unregistered in Game Mode and on exit).
-- **Quick Settings IPC (`--open-settings`):** Launch `rustbar.exe --open-settings` anytime to immediately focus the 6-tab Settings UI on an already-running instance.
+- **Non-Blocking AppBar Work-Area Reservation (Enabled by Default):** Uses Windows `SHAppBarMessage` (`ABM_NEW` / `ABM_QUERYPOS` / `ABM_SETPOS` / `ABM_REMOVE`) to reserve the exact screen strip for `rustbar` so maximized windows and their titlebars/close buttons sit **100% below/above** the bar — never blocked! Cleanly unregisters during Game Mode, Auto-Hide, and on exit.
+- **Luxury Split Floating Glass Capsules (`Top Islands` & `Bottom Islands`):** Symmetrically centered full-capsule obsidian-glass pills (`WS_EX_LAYERED` + `UpdateLayeredWindow`) with soft ambient shadow halos, luminous 1px rims, **100% transparent gaps**, **zero nested boxes**, and crisp `Segoe UI Variable Text` typography:
+  1. **CPU Capsule:** Vector IC chip icon + `%` + live 28-sample **CPU sparkline**.
+  2. **RAM Capsule:** 2px circular **ring gauge** + `%` + `GB`.
+  3. **Disk Capsule:** 2px circular **ring gauge** + `GB free`.
+  4. **Greeting Capsule:** Glowing accent dot + dynamic time-of-day greeting (`Good morning/afternoon/evening, <user>`).
+  5. **App Dock Capsule:** Crisp vector Apps grid & Folder icons + real cached 22×22 app icons with soft hover wash and glowing active bottom accent dot.
+  6. **Controls & Clock Capsule:** Optional live Network (`↓ / ↑`), vector Volume icon (click mute, scroll-wheel ±5%), vector Battery + `%`, muted Date + bold Time, vector Game bolt, and vector Settings gear.
+- **Native Direct2D1 Vector Icons:** Custom anti-aliased vector icons for CPU, Apps, Folder, Volume/Mute, Battery, Game Mode, and Settings — zero emoji font glitches across all 6 bar layouts.
+- **Optional Auto-Hide on Edge Hover (`auto_hide_bar`):** Toggle in **Settings → Bar & Taskbar** to automatically hide the bar and smoothly reveal it when hovering the screen edge.
 
 ## Why rustbar?
 
 `rustbar` unifies the most loved Windows desktop utilities into one cohesive, ultra-fast native Rust binary:
 
-| Inspired By | What `rustbar v3.1` Delivers (Pure Rust, User-Space) |
+| Inspired By | What `rustbar v3.2` Delivers (Pure Rust, User-Space) |
 | :--- | :--- |
-| **Smooth / Windhawk** | **Floating Glass Islands** with true transparent gaps, live CPU sparkline, circular RAM/Disk ring gauges, real cached Direct2D1 app icons, 6 layouts, multi-monitor picker, opt-in AppBar space reservation, and opt-in native taskbar hiding — **zero `explorer.exe` DLL injection**. |
+| **Smooth / Windhawk** | **6 Split Floating Glass Capsules** with true transparent gaps, native Direct2D1 vector icons, live CPU sparkline, circular RAM/Disk ring gauges, real cached app icons, 6 layouts, multi-monitor picker, non-blocking AppBar space reservation, and opt-in native taskbar hiding — **zero `explorer.exe` DLL injection**. |
 | **TranslucentTB** | **Dynamic Bar Mode** — crystal-clear glass on an empty desktop, smoothly shifting to high-contrast frosted/solid when any window is maximized. |
 | **TrafficMonitor** | **Live Network Speed (`↓ / ↑`)** + **CPU / RAM / Disk / Battery** telemetry via pure user-space `GetIfTable2` & `GetDiskFreeSpaceExW` — **zero `WinRing0` kernel drivers**. |
 | **Cairo / Droptop** | **Pinned Folder Stacks** (`Downloads`, `Documents`, `Desktop`) with a clickable **Newest-First (Date) / A–Z** sort toggle. |
@@ -30,10 +32,10 @@ A lightweight, pure-Rust Windows 11 desktop suite — **Floating Glass Islands b
 ## Core Features
 
 - **6 Signature Themes + Deep Live Customization**
-  - `Frosted Glass` (Windows 11 DWM Acrylic), `Minimalist Monochrome`, `Terminal Cyber`, `Cozy Dark Pastel`, `Catppuccin Mocha`, and `Tokyo Night`.
+  - `Frosted Glass` (obsidian glass + Windows 11 DWM Acrylic), `Minimalist Monochrome`, `Terminal Cyber` (`Cascadia Mono`), `Cozy Dark Pastel`, `Catppuccin Mocha`, and `Tokyo Night`.
   - 9 accent color swatches, adjustable bar height, margin, corner radius, background opacity, and per-app border exclusions (`obs64.exe`, `vlc.exe`, `mpv.exe`).
 - **Interactive Volume & Network Controls**
-  - Click the Volume pill to mute/unmute, or **scroll the mouse wheel** over it to adjust master volume (±5%) via Core Audio (`IAudioEndpointVolume`).
+  - Click the Volume icon to mute/unmute, or **scroll the mouse wheel** over it to adjust master volume (±5%) via Core Audio (`IAudioEndpointVolume`).
 - **Auto Game Mode + Click-Through Gaming HUD**
   - Toggle manually (`Alt + Shift + G`) or let `rustbar` automatically detect fullscreen games.
   - Displays a click-through Gaming HUD (`FPS`, `GPU % / °C`, `CPU %`, `RAM GB`) in any screen corner using dynamic `nvml.dll` FFI (NVIDIA) + Win32 PDH fallback (AMD/Intel) + user-space DWM composition FPS (`DwmGetCompositionTimingInfo`).
@@ -41,11 +43,11 @@ A lightweight, pure-Rust Windows 11 desktop suite — **Floating Glass Islands b
 
 ## 6-Tab Visual Settings UI
 
-Open Settings from the bar (**`⚙`**), System Tray (**Settings...**), Launcher (**`>settings`**), or CLI (`rustbar.exe --open-settings`). Every change previews live and auto-saves to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM):
+Open Settings from the bar (**gear icon**), System Tray (**Settings...**), Launcher (**`>settings`**), or CLI (`rustbar.exe --open-settings`). Every change previews live and auto-saves to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM):
 
 1. **Appearance:** 6 theme presets, 9 accent swatches, Dynamic Bar Mode, Acrylic toggle, Corner Radius & Opacity steppers.
-2. **Bar & Taskbar:** 6 layouts (`Top Islands`, `Bottom Islands`, `Top Pill`, `Top Slim`, `Bottom Dock`, `Bottom Taskbar`), Monitor picker, Bar Height & Margin steppers, **Reserve Space (AppBar)** toggle, **Icon-Only App Dock** toggle, opt-in **Hide Windows Taskbar**, Show Open Apps, Folder Stacks + Date sort, and **Run at Windows Startup** (`HKCU\...\Run`).
-3. **Modules & Widget:** Individual toggles for 24h Clock, Seconds, Date, CPU, RAM, **Disk Space Gauge**, **Greeting Pill**, Battery, Network Speed, Volume, Active Title, Desktop Widget, Widget Net row, and Window Borders.
+2. **Bar & Taskbar:** 6 layouts (`Top Islands`, `Bottom Islands`, `Top Pill`, `Top Slim`, `Bottom Dock`, `Bottom Taskbar`), Monitor picker, Bar Height & Margin steppers, **Reserve Space (AppBar)** toggle (default ON), **Auto-Hide (Edge Hover)** toggle, **Icon-Only App Dock** toggle, opt-in **Hide Windows Taskbar**, Show Open Apps, Folder Stacks + Date sort, and **Run at Windows Startup** (`HKCU\...\Run`).
+3. **Modules & Widget:** Individual toggles for 24h Clock, Seconds, Date, CPU, RAM, Disk Space Gauge, Greeting Pill, Battery, Network Speed, Volume, Active Title, Desktop Widget, Widget Net row, and Window Borders.
 4. **Power Tools:** Toggles for Clipboard History, Color Picker, Always-on-Top Pin, Window Snap Zones, Snap Gap (`0–32px`), and quick-action buttons.
 5. **Game Mode:** Live toggle, **Auto-Detect Fullscreen Games**, 4 HUD corners, Hide Main Bar, High-Perf Power Boost, and individual HUD metric toggles.
 6. **Presets & Hotkeys:** 1-click **Export Preset to Clipboard**, **Import Preset from Clipboard**, **Reset All Defaults**, and active hotkey/exclusion overview.
@@ -59,15 +61,15 @@ Open Settings from the bar (**`⚙`**), System Tray (**Settings...**), Launcher 
 
 | Action | Shortcut / Control |
 | :--- | :--- |
-| **Quick Omni-Launcher** | `Alt + Space` (or click `⌘` on bar) |
+| **Quick Omni-Launcher** | `Alt + Space` (or click Apps grid icon on bar) |
 | **Clipboard History** | `Ctrl + Shift + V` (or `>clip` in Launcher) |
 | **Screen Color Picker** | `Ctrl + Shift + C` (or `>color` in Launcher) |
 | **Pin Window Always-on-Top** | `Ctrl + Win + T` (or `>top` in Launcher) |
 | **Snap Active Window** | `Alt + Win + Left / Right / Up / Down / C` |
-| **Toggle Game Mode + HUD** | `Alt + Shift + G` (or click `Game` on bar) |
-| **Open Visual Settings** | Click `⚙` on bar, Tray → **Settings...**, `>settings`, or `rustbar.exe --open-settings` |
-| **Adjust / Mute Volume** | Scroll wheel / click on Volume pill |
-| **Open Folder Stack** | Click `📁` / `Files` on bar (toggle **Date / A–Z** inside flyout) |
+| **Toggle Game Mode + HUD** | `Alt + Shift + G` (or click Game bolt icon on bar) |
+| **Open Visual Settings** | Click Settings gear icon on bar, Tray → **Settings...**, `>settings`, or `rustbar.exe --open-settings` |
+| **Adjust / Mute Volume** | Scroll wheel / click on Volume icon |
+| **Open Folder Stack** | Click Folder icon on bar (toggle **Date / A–Z** inside flyout) |
 | **Inline Calculator & Units** | Type e.g. `24 * 15`, `= (10+5)^2`, `0xff`, `100 km to mi`, `72 f to c` in Launcher |
 | **Fast File Search** | Type `f <filename>` in Launcher |
 | **Launcher Commands** | `>settings`, `>theme`, `>pos`, `>clip`, `>color`, `>top`, `>snap left/right/center/max`, `>widget`, `>borders`, `>game`, `>export`, `>import`, `>quit` |
@@ -81,10 +83,10 @@ Compiles cleanly on **`stable-x86_64-pc-windows-gnu`** (MinGW-w64) and MSVC with
 git clone https://github.com/aMelonGod1/rustbar.git
 cd rustbar
 
-# Run all 29 unit tests
+# Run all 30 unit tests
 cargo test
 
-# Build optimized stripped release binary (~762 KB)
+# Build optimized stripped release binary (~768 KB)
 cargo build --release
 
 # Launch

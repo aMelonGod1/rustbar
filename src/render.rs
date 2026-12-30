@@ -869,6 +869,490 @@ fn rt_draw_window_icon(
     true
 }
 
+/// Draws a luxury floating obsidian-glass capsule with soft outer ambient shadow halo,
+/// deep glass fill, and subtle top-lit 1px luminous rim.
+#[allow(clippy::too_many_arguments)]
+fn rt_draw_glass_capsule(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    theme: &ThemeColors,
+) {
+    if w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let shadow_outer = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.14,
+    };
+    let shadow_inner = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.22,
+    };
+    rt_fill_rounded_rect(
+        target,
+        brush,
+        x - 1.5,
+        y - 0.5,
+        w + 3.0,
+        h + 3.0,
+        radius + 1.5,
+        shadow_outer,
+    );
+    rt_fill_rounded_rect(
+        target,
+        brush,
+        x - 0.5,
+        y + 0.5,
+        w + 1.0,
+        h + 1.5,
+        radius + 0.5,
+        shadow_inner,
+    );
+
+    // Core glass fill
+    rt_fill_rounded_rect(target, brush, x, y, w, h, radius, theme.bg);
+
+    // Crisp luminous 1px glass rim
+    let glass_rim = blend_color(
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.13,
+        },
+        theme.border,
+        0.35,
+    );
+    rt_stroke_rounded_rect(target, brush, x, y, w, h, radius, 1.0, glass_rim);
+}
+
+/// Minimalist IC chip vector icon (square body + inner die + 8 pins).
+fn rt_draw_icon_cpu(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let body = size * 0.56;
+    let half = body * 0.5;
+    let bx = cx - half;
+    let by = cy - half;
+    rt_stroke_rounded_rect(target, brush, bx, by, body, body, 2.0, 1.3, color);
+
+    let die = size * 0.22;
+    rt_fill_rounded_rect(
+        target,
+        brush,
+        cx - die * 0.5,
+        cy - die * 0.5,
+        die,
+        die,
+        1.0,
+        with_alpha(color, 0.75),
+    );
+
+    let pin = (size * 0.16).max(2.0);
+    let off = body * 0.24;
+    for s in [-off, off] {
+        rt_draw_line(target, brush, cx + s, by - pin, cx + s, by, 1.2, color);
+        rt_draw_line(
+            target,
+            brush,
+            cx + s,
+            by + body,
+            cx + s,
+            by + body + pin,
+            1.2,
+            color,
+        );
+        rt_draw_line(target, brush, bx - pin, cy + s, bx, cy + s, 1.2, color);
+        rt_draw_line(
+            target,
+            brush,
+            bx + body,
+            cy + s,
+            bx + body + pin,
+            cy + s,
+            1.2,
+            color,
+        );
+    }
+}
+
+/// Clean 2x2 rounded-square app launcher grid icon.
+fn rt_draw_icon_apps(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let cell = (size * 0.34).max(3.5);
+    let gap = (size * 0.14).max(2.0);
+    let total = cell * 2.0 + gap;
+    let x0 = cx - total * 0.5;
+    let y0 = cy - total * 0.5;
+    let r = (cell * 0.32).clamp(1.2, 2.5);
+    for row in 0..2 {
+        for col in 0..2 {
+            let x = x0 + (col as f32) * (cell + gap);
+            let y = y0 + (row as f32) * (cell + gap);
+            rt_fill_rounded_rect(target, brush, x, y, cell, cell, r, color);
+        }
+    }
+}
+
+/// Minimalist folder silhouette icon.
+fn rt_draw_icon_folder(
+    target: &ID2D1RenderTarget,
+    factories: &D2dFactories,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let w = size * 0.92;
+    let h = size * 0.72;
+    let x = cx - w * 0.5;
+    let y = cy - h * 0.5;
+    let tab_w = w * 0.42;
+    let tab_h = h * 0.22;
+
+    unsafe {
+        if let Ok(geo) = factories.d2d.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(D2D_POINT_2F { x, y: y + h }, D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(D2D_POINT_2F { x, y });
+                sink.AddLine(D2D_POINT_2F { x: x + tab_w, y });
+                sink.AddLine(D2D_POINT_2F {
+                    x: x + tab_w + tab_h,
+                    y: y + tab_h,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: x + w,
+                    y: y + tab_h,
+                });
+                sink.AddLine(D2D_POINT_2F { x: x + w, y: y + h });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&with_alpha(color, 0.16));
+                    target.FillGeometry(&geo, brush, None);
+                    brush.SetColor(&color);
+                    target.DrawGeometry(&geo, brush, 1.4, None);
+                }
+            }
+        }
+    }
+}
+
+/// Crisp speaker cone + sound wave arcs (or clean muted X).
+#[allow(clippy::too_many_arguments)]
+fn rt_draw_icon_volume(
+    target: &ID2D1RenderTarget,
+    factories: &D2dFactories,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    level: u8,
+    muted: bool,
+    color: D2D1_COLOR_F,
+    muted_color: D2D1_COLOR_F,
+) {
+    let active_col = if muted { muted_color } else { color };
+    let left = cx - size * 0.44;
+    let cone_mid = cx - size * 0.16;
+    let cone_right = cx + size * 0.04;
+    let box_h = size * 0.28;
+    let cone_h = size * 0.56;
+
+    unsafe {
+        if let Ok(geo) = factories.d2d.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: left,
+                        y: cy - box_h * 0.5,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: cone_mid,
+                    y: cy - box_h * 0.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cone_right,
+                    y: cy - cone_h * 0.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cone_right,
+                    y: cy + cone_h * 0.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cone_mid,
+                    y: cy + box_h * 0.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: left,
+                    y: cy + box_h * 0.5,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&active_col);
+                    target.FillGeometry(&geo, brush, None);
+                }
+            }
+        }
+    }
+
+    if muted {
+        let x1 = cx + size * 0.18;
+        let x2 = cx + size * 0.44;
+        let dy = size * 0.15;
+        rt_draw_line(target, brush, x1, cy - dy, x2, cy + dy, 1.4, muted_color);
+        rt_draw_line(target, brush, x2, cy - dy, x1, cy + dy, 1.4, muted_color);
+        return;
+    }
+
+    let wave_count = if level == 0 {
+        0
+    } else if level < 50 {
+        1
+    } else {
+        2
+    };
+    for i in 0..wave_count {
+        let r = size * (0.20 + (i as f32) * 0.16);
+        let a0 = -0.68_f32;
+        let a1 = 0.68_f32;
+        let ox = cone_right + 1.0;
+        let start_pt = D2D_POINT_2F {
+            x: ox + r * a0.cos(),
+            y: cy + r * a0.sin(),
+        };
+        let end_pt = D2D_POINT_2F {
+            x: ox + r * a1.cos(),
+            y: cy + r * a1.sin(),
+        };
+        unsafe {
+            if let Ok(geo) = factories.d2d.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(start_pt, D2D1_FIGURE_BEGIN_HOLLOW);
+                    let arc = D2D1_ARC_SEGMENT {
+                        point: end_pt,
+                        size: D2D_SIZE_F {
+                            width: r,
+                            height: r,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    };
+                    sink.AddArc(&arc);
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        brush.SetColor(&color);
+                        target.DrawGeometry(&geo, brush, 1.35, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Crisp horizontal battery outline + tip + proportional inner fill bar.
+#[allow(clippy::too_many_arguments)]
+fn rt_draw_icon_battery(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    pct: u8,
+    charging: bool,
+    color: D2D1_COLOR_F,
+    fill_color: D2D1_COLOR_F,
+) {
+    let w = size * 1.12;
+    let h = size * 0.62;
+    let x = cx - w * 0.5 - 1.0;
+    let y = cy - h * 0.5;
+    rt_stroke_rounded_rect(target, brush, x, y, w, h, 2.2, 1.25, color);
+
+    let nub_w = 2.0;
+    let nub_h = (h * 0.42).max(3.0);
+    rt_fill_rounded_rect(
+        target,
+        brush,
+        x + w + 0.8,
+        cy - nub_h * 0.5,
+        nub_w,
+        nub_h,
+        1.0,
+        color,
+    );
+
+    let pad = 2.2;
+    let max_fill_w = (w - pad * 2.0).max(1.0);
+    let frac = (pct.min(100) as f32) / 100.0;
+    let fill_w = (max_fill_w * frac).max(if pct > 0 { 1.5 } else { 0.0 });
+    if fill_w > 0.0 {
+        rt_fill_rounded_rect(
+            target,
+            brush,
+            x + pad,
+            y + pad,
+            fill_w,
+            (h - pad * 2.0).max(1.0),
+            1.0,
+            fill_color,
+        );
+    }
+
+    if charging {
+        let bx = x + w * 0.5;
+        let by = cy;
+        let bolt_col = D2D1_COLOR_F {
+            r: 0.06,
+            g: 0.08,
+            b: 0.12,
+            a: 0.92,
+        };
+        rt_draw_line(
+            target,
+            brush,
+            bx + 1.2,
+            by - h * 0.28,
+            bx - 1.4,
+            by + 0.4,
+            1.3,
+            bolt_col,
+        );
+        rt_draw_line(
+            target,
+            brush,
+            bx - 1.4,
+            by + 0.4,
+            bx + 1.4,
+            by - 0.4,
+            1.3,
+            bolt_col,
+        );
+        rt_draw_line(
+            target,
+            brush,
+            bx + 1.4,
+            by - 0.4,
+            bx - 1.2,
+            by + h * 0.28,
+            1.3,
+            bolt_col,
+        );
+    }
+}
+
+/// Crisp minimalist lightning-boost icon for Game Mode.
+fn rt_draw_icon_game(
+    target: &ID2D1RenderTarget,
+    factories: &D2dFactories,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let r = size * 0.46;
+    unsafe {
+        if let Ok(geo) = factories.d2d.CreatePathGeometry() {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: cx + r * 0.18,
+                        y: cy - r,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r * 0.62,
+                    y: cy + r * 0.08,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r * 0.04,
+                    y: cy + r * 0.08,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - r * 0.22,
+                    y: cy + r,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + r * 0.62,
+                    y: cy - r * 0.08,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + r * 0.04,
+                    y: cy - r * 0.08,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&color);
+                    target.FillGeometry(&geo, brush, None);
+                }
+            }
+        }
+    }
+}
+
+/// Clean circular gear icon with 8 radial teeth and inner hollow center.
+fn rt_draw_icon_settings(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+) {
+    let ring_r = size * 0.26;
+    let tooth_inner = size * 0.30;
+    let tooth_outer = size * 0.44;
+    let ellipse = D2D1_ELLIPSE {
+        point: D2D_POINT_2F { x: cx, y: cy },
+        radiusX: ring_r,
+        radiusY: ring_r,
+    };
+    unsafe {
+        brush.SetColor(&color);
+        target.DrawEllipse(&ellipse, brush, 1.6, None);
+    }
+    for i in 0..8 {
+        let angle = (i as f32) * (PI * 0.25);
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        rt_draw_line(
+            target,
+            brush,
+            cx + tooth_inner * cos_a,
+            cy + tooth_inner * sin_a,
+            cx + tooth_outer * cos_a,
+            cy + tooth_outer * sin_a,
+            1.7,
+            color,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Standard HWND Direct2D1 Surface
 // ---------------------------------------------------------------------------
@@ -1036,6 +1520,7 @@ impl D2dSurface {
         rt_fill_rounded_rect(&self.target, &self.brush, x, y, w, h, radius, color);
     }
 
+    #[allow(dead_code)]
     pub fn stroke_rounded_rect(
         &self,
         x: f32,
@@ -1072,8 +1557,97 @@ impl D2dSurface {
     }
 
     /// Draws a filled anti-aliased circle at `(cx, cy)`.
+    #[allow(dead_code)]
     pub fn draw_circle(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
         rt_draw_circle(&self.target, &self.brush, cx, cy, radius, color);
+    }
+
+    /// Draws a luxury floating glass capsule with subtle shadow halo, glass fill, and 1px rim.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_glass_capsule(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        theme: &ThemeColors,
+    ) {
+        rt_draw_glass_capsule(&self.target, &self.brush, x, y, w, h, radius, theme);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_cpu(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_cpu(&self.target, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_apps(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_apps(&self.target, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_folder(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_folder(&self.target, &self.factories, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_icon_volume(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        level: u8,
+        muted: bool,
+        color: D2D1_COLOR_F,
+        muted_color: D2D1_COLOR_F,
+    ) {
+        rt_draw_icon_volume(
+            &self.target,
+            &self.factories,
+            &self.brush,
+            cx,
+            cy,
+            size,
+            level,
+            muted,
+            color,
+            muted_color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_icon_battery(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        pct: u8,
+        charging: bool,
+        color: D2D1_COLOR_F,
+        fill_color: D2D1_COLOR_F,
+    ) {
+        rt_draw_icon_battery(
+            &self.target,
+            &self.brush,
+            cx,
+            cy,
+            size,
+            pct,
+            charging,
+            color,
+            fill_color,
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_game(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_game(&self.target, &self.factories, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_settings(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_settings(&self.target, &self.brush, cx, cy, size, color);
     }
 
     /// Draws a smooth Direct2D1 polyline sparkline with subtle area tint for `0.0..=100.0` samples.
@@ -1189,6 +1763,7 @@ impl D2dSurface {
 
     /// Draws a crisp rounded pill button with active and hover styling.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn draw_pill_button(
         &self,
         x: f32,
@@ -1635,6 +2210,7 @@ impl LayeredD2dSurface {
         rt_fill_rounded_rect(&self.target, &self.brush, x, y, w, h, radius, color);
     }
 
+    #[allow(dead_code)]
     pub fn stroke_rounded_rect(
         &self,
         x: f32,
@@ -1670,8 +2246,97 @@ impl LayeredD2dSurface {
         rt_draw_line(&self.target, &self.brush, x1, y1, x2, y2, stroke_width, color);
     }
 
+    #[allow(dead_code)]
     pub fn draw_circle(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
         rt_draw_circle(&self.target, &self.brush, cx, cy, radius, color);
+    }
+
+    /// Draws a luxury floating glass capsule with subtle shadow halo, glass fill, and 1px rim.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_glass_capsule(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        theme: &ThemeColors,
+    ) {
+        rt_draw_glass_capsule(&self.target, &self.brush, x, y, w, h, radius, theme);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_cpu(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_cpu(&self.target, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_apps(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_apps(&self.target, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_folder(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_folder(&self.target, &self.factories, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_icon_volume(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        level: u8,
+        muted: bool,
+        color: D2D1_COLOR_F,
+        muted_color: D2D1_COLOR_F,
+    ) {
+        rt_draw_icon_volume(
+            &self.target,
+            &self.factories,
+            &self.brush,
+            cx,
+            cy,
+            size,
+            level,
+            muted,
+            color,
+            muted_color,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw_icon_battery(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        pct: u8,
+        charging: bool,
+        color: D2D1_COLOR_F,
+        fill_color: D2D1_COLOR_F,
+    ) {
+        rt_draw_icon_battery(
+            &self.target,
+            &self.brush,
+            cx,
+            cy,
+            size,
+            pct,
+            charging,
+            color,
+            fill_color,
+        );
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_game(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_game(&self.target, &self.factories, &self.brush, cx, cy, size, color);
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_icon_settings(&self, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+        rt_draw_icon_settings(&self.target, &self.brush, cx, cy, size, color);
     }
 
     #[allow(dead_code)]
@@ -1724,6 +2389,7 @@ impl LayeredD2dSurface {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn draw_pill_button(
         &self,
         x: f32,

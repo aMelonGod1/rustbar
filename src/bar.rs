@@ -24,7 +24,7 @@ use crate::render::{
 };
 use crate::taskbar::OpenApp;
 use crate::telemetry::{enumerate_monitors, format_net_rate, time_of_day_greeting, SystemStats};
-use crate::theme::{theme_for_config_dynamic, ThemeColors};
+use crate::theme::{rgba, theme_for_config_dynamic};
 
 pub const WM_APP_CMD: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -77,7 +77,7 @@ pub const CMD_TOGGLE_HUD_GPU: usize = 43;
 pub const CMD_TOGGLE_HUD_CPU: usize = 44;
 pub const CMD_TOGGLE_HUD_RAM: usize = 45;
 
-// v3.0 & v3.1 settings commands
+// v3.0 - v3.2 settings commands
 pub const CMD_TOGGLE_DYNAMIC_BAR: usize = 46;
 pub const CMD_CYCLE_MONITOR: usize = 47;
 pub const CMD_TOGGLE_SHOW_NETWORK: usize = 48;
@@ -98,6 +98,7 @@ pub const CMD_TOGGLE_SHOW_DISK: usize = 62;
 pub const CMD_TOGGLE_SHOW_GREETING: usize = 63;
 pub const CMD_TOGGLE_ICON_ONLY_APPS: usize = 64;
 pub const CMD_TOGGLE_RESERVE_SPACE: usize = 65;
+pub const CMD_TOGGLE_AUTO_HIDE: usize = 66;
 
 const BTN_SEARCH: u32 = 1;
 const BTN_FOLDERS: u32 = 2;
@@ -117,6 +118,7 @@ struct BarInner {
     surface: Option<BarSurface>,
     screen_x: i32,
     screen_y: i32,
+    reserved_rect: Option<(i32, i32, i32, i32)>,
     config: AppConfig,
     stats: SystemStats,
     apps: Vec<OpenApp>,
@@ -164,7 +166,7 @@ impl StatusBar {
                 ex_style |= WS_EX_LAYERED;
             }
 
-            let (x, y, w, h) = compute_bar_rect(config, 1.0);
+            let (x, y, w, h) = compute_bar_rect(config, 1.0, None);
             let hwnd = CreateWindowExW(
                 ex_style,
                 class_name,
@@ -181,7 +183,7 @@ impl StatusBar {
             )?;
 
             let dpi_scale = get_window_dpi_scale(hwnd);
-            let (rx, ry, rw, rh) = compute_bar_rect(config, dpi_scale);
+            let (rx, ry, rw, rh) = compute_bar_rect(config, dpi_scale, None);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, rx, ry, rw, rh, SWP_NOACTIVATE);
 
             let surface = build_bar_surface(hwnd, rw, rh, config, false, &factories);
@@ -193,6 +195,7 @@ impl StatusBar {
                     surface,
                     screen_x: rx,
                     screen_y: ry,
+                    reserved_rect: None,
                     config: config.clone(),
                     stats: SystemStats::default(),
                     apps: Vec::new(),
@@ -225,7 +228,12 @@ impl StatusBar {
         } else {
             ((config.bar_margin.clamp(0, 24) as f32) * scale).round() as i32
         };
-        h + margin
+        let extra = if config.position.is_islands() {
+            (4.0 * scale).round() as i32
+        } else {
+            0
+        };
+        h + margin + extra
     }
 
     pub fn update(
@@ -239,6 +247,7 @@ impl StatusBar {
         let mut need_reposition = false;
         let mut need_mode_switch = false;
         let mut need_style = false;
+        let mut reserved = None;
 
         BAR_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -264,6 +273,7 @@ impl StatusBar {
                     {
                         need_style = true;
                     }
+                    reserved = inner.reserved_rect;
                     inner.config = config.clone();
                     inner.stats = stats.clone();
                     inner.apps = apps.to_vec();
@@ -274,9 +284,9 @@ impl StatusBar {
         });
 
         if need_mode_switch {
-            self.switch_surface_mode(config, any_maximized);
+            self.switch_surface_mode(config, any_maximized, reserved);
         } else if need_reposition {
-            self.reposition(config);
+            self.reposition_with_reserved(config, reserved);
         } else if need_style && !config.position.is_islands() {
             let theme = theme_for_config_dynamic(config, any_maximized);
             let rounded = is_floating_classic(config.position);
@@ -286,9 +296,14 @@ impl StatusBar {
         trigger_bar_paint(self.hwnd);
     }
 
-    fn switch_surface_mode(&self, config: &AppConfig, any_maximized: bool) {
+    fn switch_surface_mode(
+        &self,
+        config: &AppConfig,
+        any_maximized: bool,
+        reserved: Option<(i32, i32, i32, i32)>,
+    ) {
         let scale = get_window_dpi_scale(self.hwnd);
-        let (x, y, w, h) = compute_bar_rect(config, scale);
+        let (x, y, w, h) = compute_bar_rect(config, scale, reserved);
         let is_islands = config.position.is_islands();
 
         unsafe {
@@ -315,7 +330,6 @@ impl StatusBar {
                 if let Some(inner) = guard.as_mut() {
                     inner.screen_x = x;
                     inner.screen_y = y;
-                    // Drop old surface before creating new one
                     inner.surface = None;
                     inner.surface =
                         build_bar_surface(self.hwnd, w, h, config, any_maximized, &inner.factories);
@@ -325,11 +339,25 @@ impl StatusBar {
     }
 
     pub fn reposition(&self, config: &AppConfig) {
+        let reserved = BAR_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|i| i.reserved_rect))
+        });
+        self.reposition_with_reserved(config, reserved);
+    }
+
+    pub fn reposition_with_reserved(
+        &self,
+        config: &AppConfig,
+        reserved: Option<(i32, i32, i32, i32)>,
+    ) {
         let scale = get_window_dpi_scale(self.hwnd);
-        let (x, y, w, h) = compute_bar_rect(config, scale);
+        let (x, y, w, h) = compute_bar_rect(config, scale, reserved);
         BAR_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(inner) = guard.as_mut() {
+                    inner.reserved_rect = reserved;
                     inner.screen_x = x;
                     inner.screen_y = y;
                     if let Some(ref mut surf) = inner.surface {
@@ -378,6 +406,15 @@ impl StatusBar {
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        BAR_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|i| i.visible))
+                .unwrap_or(false)
+        })
+    }
+
     pub fn destroy(&self) {
         BAR_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -409,7 +446,6 @@ fn build_bar_surface(
     factories: &D2dFactories,
 ) -> Option<BarSurface> {
     if config.position.is_islands() {
-        // No DWM backdrop behind transparent gaps between floating islands
         apply_window_style(hwnd, false, false);
         LayeredD2dSurface::with_factories(hwnd, w.max(1) as u32, h.max(1) as u32, factories.clone())
             .ok()
@@ -455,7 +491,11 @@ const fn is_edge_pinned(pos: BarPosition) -> bool {
     matches!(pos, BarPosition::TopSlim | BarPosition::BottomSlim)
 }
 
-fn compute_bar_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
+fn compute_bar_rect(
+    config: &AppConfig,
+    scale: f32,
+    reserved: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32, i32, i32) {
     let monitors = enumerate_monitors();
     let mon = monitors
         .get(config.target_monitor)
@@ -469,6 +509,28 @@ fn compute_bar_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
     let mon_w = right - left;
     let h = ((config.bar_height.clamp(32, 56) as f32) * scale).round() as i32;
     let margin = ((config.bar_margin.clamp(0, 24) as f32) * scale).round() as i32;
+
+    // If AppBar reserved a strip, anchor cleanly inside it!
+    if let Some((rl, rt, rr, rb)) = reserved {
+        let rw = (rr - rl).max(640);
+        let rh = (rb - rt).max(h);
+        return match config.position {
+            BarPosition::TopIslands | BarPosition::BottomIslands => {
+                let win_h = (h + (4.0 * scale).round() as i32).min(rh);
+                let y = rt + (rh - win_h) / 2;
+                (rl, y, rw, win_h)
+            }
+            BarPosition::TopPill | BarPosition::BottomDock => {
+                let margin_x = (margin.max(8) * 2).min(rw / 6);
+                let w = (rw - margin_x * 2).max(640);
+                let x = rl + (rw - w) / 2;
+                let y = rt + (rh - h) / 2;
+                (x, y, w, h)
+            }
+            BarPosition::TopSlim | BarPosition::BottomSlim => (rl, rt, rw, h),
+        };
+    }
+
     let bottom_anchor = if config.hide_windows_taskbar {
         bottom
     } else {
@@ -477,14 +539,12 @@ fn compute_bar_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
 
     match config.position {
         BarPosition::TopIslands => {
-            let mx = (margin.max(8) as f32 * 1.4).round() as i32;
-            let w = (mon_w - mx * 2).max(640);
-            (left + mx, top + margin, w, h)
+            let win_h = h + (4.0 * scale).round() as i32;
+            (left, top + margin.saturating_sub(2), mon_w, win_h)
         }
         BarPosition::BottomIslands => {
-            let mx = (margin.max(8) as f32 * 1.4).round() as i32;
-            let w = (mon_w - mx * 2).max(640);
-            (left + mx, bottom_anchor - h - margin, w, h)
+            let win_h = h + (4.0 * scale).round() as i32;
+            (left, bottom_anchor - win_h - margin.saturating_sub(2), mon_w, win_h)
         }
         BarPosition::TopPill => {
             let margin_x = (margin.max(8) * 2).min(mon_w / 6);
@@ -505,7 +565,7 @@ fn compute_bar_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
     }
 }
 
-fn format_clock(cfg: &AppConfig) -> String {
+fn format_clock_parts(cfg: &AppConfig) -> (Option<String>, String) {
     let st = unsafe { GetLocalTime() };
     let time_part = if cfg.clock_24h {
         if cfg.show_clock_seconds {
@@ -528,7 +588,7 @@ fn format_clock(cfg: &AppConfig) -> String {
     };
 
     if !cfg.show_date {
-        return time_part;
+        return (None, time_part);
     }
 
     let weekday = match st.wDayOfWeek {
@@ -540,130 +600,31 @@ fn format_clock(cfg: &AppConfig) -> String {
         5 => "Fri",
         _ => "Sat",
     };
-    let month = match st.wMonth {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    format!("{}  •  {}, {} {:02}", time_part, weekday, month, st.wDay)
+    (Some(format!("{} {:02}", weekday, st.wDay)), time_part)
 }
 
-fn with_alpha(mut c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    c.a = a.clamp(0.0, 1.0);
-    c
+#[inline]
+fn hover_wash() -> D2D1_COLOR_F {
+    rgba(255, 255, 255, 0.10)
 }
 
-fn draw_muted_vol_pill_layered(
-    surface: &LayeredD2dSurface,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    label: &str,
-    muted: bool,
-    hovered: bool,
-    theme: &ThemeColors,
-    font_size: f32,
-) {
-    if muted {
-        let r = (theme.corner_radius * 0.55).clamp(5.0, h * 0.5);
-        let bg = if hovered {
-            with_alpha(theme.surface, 0.95)
-        } else {
-            with_alpha(theme.surface, 0.72)
-        };
-        let border = with_alpha(theme.warn, if hovered { 0.85 } else { 0.50 });
-        surface.fill_rounded_rect(x, y, w, h, r, bg);
-        surface.stroke_rounded_rect(x, y, w, h, r, 1.0, border);
-        surface.draw_text(
-            label,
-            x + 4.0,
-            y,
-            (w - 8.0).max(1.0),
-            h,
-            theme.font_family,
-            font_size,
-            false,
-            theme.warn,
-            TextAlign::Center,
-        );
-    } else {
-        surface.draw_pill_button(x, y, w, h, label, false, hovered, theme, font_size);
-    }
+#[inline]
+fn active_wash() -> D2D1_COLOR_F {
+    rgba(255, 255, 255, 0.09)
 }
 
-fn draw_muted_vol_pill_hwnd(
-    surface: &D2dSurface,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    label: &str,
-    muted: bool,
-    hovered: bool,
-    theme: &ThemeColors,
-    font_size: f32,
-) {
-    if muted {
-        let r = (theme.corner_radius * 0.55).clamp(5.0, h * 0.5);
-        let bg = if hovered {
-            with_alpha(theme.surface, 0.95)
-        } else {
-            with_alpha(theme.surface, 0.72)
-        };
-        let border = with_alpha(theme.warn, if hovered { 0.85 } else { 0.50 });
-        surface.fill_rounded_rect(x, y, w, h, r, bg);
-        surface.stroke_rounded_rect(x, y, w, h, r, 1.0, border);
-        surface.draw_text(
-            label,
-            x + 4.0,
-            y,
-            (w - 8.0).max(1.0),
-            h,
-            theme.font_family,
-            font_size,
-            false,
-            theme.warn,
-            TextAlign::Center,
-        );
-    } else {
-        surface.draw_pill_button(x, y, w, h, label, false, hovered, theme, font_size);
-    }
+#[inline]
+fn hair_divider() -> D2D1_COLOR_F {
+    rgba(255, 255, 255, 0.12)
 }
 
-fn draw_island_glass(
-    surface: &LayeredD2dSurface,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    theme: &ThemeColors,
-    any_maximized: bool,
-) {
-    let mut bg = theme.bg;
-    // Keep floating glass islands super crisp & readable over any wallpaper
-    bg.a = if any_maximized {
-        bg.a.max(0.92)
-    } else {
-        bg.a.clamp(0.76, 0.92)
-    };
-    let border = with_alpha(theme.border, if any_maximized { 0.70 } else { 0.55 });
-    surface.fill_rounded_rect(x, y, w, h, r, bg);
-    surface.stroke_rounded_rect(x, y, w, h, r, 1.0, border);
+#[inline]
+fn ring_track() -> D2D1_COLOR_F {
+    rgba(255, 255, 255, 0.13)
 }
 
 // =============================================================================
-// FLOATING GLASS ISLANDS RENDERER (LayeredD2dSurface — True Transparent Gaps!)
+// v3.2 LUXURY FLOATING GLASS CAPSULES (6 Symmetrically Centered Pills!)
 // =============================================================================
 
 fn paint_bar_layered(inner: &mut BarInner) {
@@ -674,16 +635,25 @@ fn paint_bar_layered(inner: &mut BarInner) {
     let w = surface.width();
     let h = surface.height();
     let s = surface.dpi_scale();
-    let theme = theme_for_config_dynamic(&inner.config, inner.any_maximized);
-    let iy = 1.0;
-    let ih = (h - 2.0).max(20.0);
-    let ir = (theme.corner_radius * s).clamp(10.0 * s, ih * 0.5);
-    let island_gap = 10.0 * s;
-    let pill_h = (ih - 10.0 * s).clamp(20.0 * s, 32.0 * s);
-    let pill_y = iy + (ih - pill_h) * 0.5;
-    let font_size = (ih * 0.29).clamp(11.0 * s, 12.5 * s);
-    let small_font = (font_size - 0.6 * s).max(10.5 * s);
-    let ip = 12.0 * s; // internal island horizontal padding
+    let mut theme = theme_for_config_dynamic(&inner.config, inner.any_maximized);
+    theme.bg.a = if inner.any_maximized {
+        theme.bg.a.max(0.92)
+    } else {
+        theme.bg.a.clamp(0.82, 0.94)
+    };
+
+    // Leave clean 3px breathing room top/bottom for draw_glass_capsule's soft outer shadow halo
+    let pill_h = (h - 6.0 * s).clamp(28.0 * s, 44.0 * s);
+    let pill_y = (h - pill_h) * 0.5;
+    let pill_r = pill_h * 0.5; // Full capsule radius!
+    let pad = 14.0 * s;
+    let cap_gap = 10.0 * s;
+    let font_main = (pill_h * 0.31).clamp(11.5 * s, 13.0 * s);
+    let font_sub = (font_main - 1.0 * s).max(10.0 * s);
+    let icon_btn_w = 30.0 * s;
+    let icon_btn_h = (pill_h - 8.0 * s).max(22.0 * s);
+    let icon_btn_y = pill_y + (pill_h - icon_btn_h) * 0.5;
+    let icon_sz = 14.5 * s;
 
     inner.hit_rects.clear();
     inner.app_hwnds.clear();
@@ -691,595 +661,582 @@ fn paint_bar_layered(inner: &mut BarInner) {
     surface.begin_draw();
     surface.clear_transparent();
 
-    // -------------------------------------------------------------------------
-    // Pre-measure ISLAND 1 (Left Telemetry: CPU Sparkline + RAM Ring + Disk Ring)
-    // -------------------------------------------------------------------------
+    // --- Pre-measure Capsule 1: CPU ---
     let cpu_val = inner.stats.cpu_percent.round() as u32;
-    let cpu_txt = format!("CPU {}%", cpu_val);
-    let ram_txt = format!("{}%", inner.stats.ram_percent);
-    let ram_gb_txt = format!("{:.1}G", inner.stats.ram_used_gb);
-    let disk_txt = format!("{:.0}G free", inner.stats.disk_free_gb);
-
-    let spark_w = 46.0 * s;
-    let ring_r = (8.5 * s).min(ih * 0.25);
-    let ring_d = ring_r * 2.0;
-
-    let mut i1_sections: Vec<f32> = Vec::new();
-    let cpu_txt_w = if inner.config.show_cpu {
-        let (tw, _) = surface.measure_text(&cpu_txt, theme.font_family, small_font, true);
-        let sw = tw + 6.0 * s + spark_w;
-        i1_sections.push(sw);
-        tw
-    } else {
-        0.0
-    };
-    let (ram_pct_w, ram_gb_w) = if inner.config.show_ram {
-        let (w1, _) = surface.measure_text(&ram_txt, theme.font_family, small_font, true);
-        let (w2, _) = surface.measure_text(&ram_gb_txt, theme.font_family, small_font - 0.5 * s, false);
-        i1_sections.push(ring_d + 6.0 * s + w1 + 4.0 * s + w2);
-        (w1, w2)
-    } else {
-        (0.0, 0.0)
-    };
-    let disk_txt_w = if inner.config.show_disk {
-        let (tw, _) = surface.measure_text(&disk_txt, theme.font_family, small_font, false);
-        i1_sections.push(ring_d + 6.0 * s + tw);
-        tw
+    let cpu_txt = format!("{}%", cpu_val);
+    let spark_w = 42.0 * s;
+    let (cpu_tw, _) = surface.measure_text(&cpu_txt, theme.font_family, font_main, true);
+    let cap_cpu_w = if inner.config.show_cpu {
+        pad + 15.0 * s + 6.0 * s + cpu_tw + 8.0 * s + spark_w + pad
     } else {
         0.0
     };
 
-    let i1_w = if i1_sections.is_empty() {
-        0.0
+    // --- Pre-measure Capsule 2: RAM ---
+    let ram_pct_txt = format!("{}%", inner.stats.ram_percent);
+    let ram_gb_txt = format!("{:.1} GB", inner.stats.ram_used_gb);
+    let ring_r = (8.0 * s).min(pill_h * 0.24);
+    let (ram_w1, _) = surface.measure_text(&ram_pct_txt, theme.font_family, font_main, true);
+    let (ram_w2, _) = surface.measure_text(&ram_gb_txt, theme.font_family, font_sub, false);
+    let cap_ram_w = if inner.config.show_ram {
+        pad + ring_r * 2.0 + 7.0 * s + ram_w1 + 5.0 * s + ram_w2 + pad
     } else {
-        ip * 2.0
-            + i1_sections.iter().sum::<f32>()
-            + (i1_sections.len().saturating_sub(1) as f32) * 16.0 * s
+        0.0
     };
 
-    // Draw Island 1
-    let i1_right = if i1_w > 0.0 {
-        draw_island_glass(surface, 0.0, iy, i1_w, ih, ir, &theme, inner.any_maximized);
-        let mut cx = ip;
-        let mut drew_prev = false;
+    // --- Pre-measure Capsule 3: Disk ---
+    let disk_gb_txt = format!("{:.1} GB", inner.stats.disk_free_gb);
+    let disk_sub_txt = "free";
+    let (disk_w1, _) = surface.measure_text(&disk_gb_txt, theme.font_family, font_main, true);
+    let (disk_w2, _) = surface.measure_text(disk_sub_txt, theme.font_family, font_sub, false);
+    let cap_disk_w = if inner.config.show_disk {
+        pad + ring_r * 2.0 + 7.0 * s + disk_w1 + 4.0 * s + disk_w2 + pad
+    } else {
+        0.0
+    };
 
-        if inner.config.show_cpu {
-            let cpu_col = if cpu_val >= 85 {
-                theme.danger
-            } else if cpu_val >= 60 {
-                theme.warn
-            } else {
-                theme.accent
-            };
-            surface.draw_text(
-                &cpu_txt,
-                cx,
-                iy,
-                cpu_txt_w + 2.0,
-                ih,
-                theme.font_family,
-                small_font,
-                true,
-                cpu_col,
-                TextAlign::Left,
-            );
-            cx += cpu_txt_w + 6.0 * s;
-            let spark_h = (ih - 16.0 * s).clamp(14.0 * s, 20.0 * s);
-            let spark_y = iy + (ih - spark_h) * 0.5;
-            surface.draw_sparkline(cx, spark_y, spark_w, spark_h, &inner.stats.cpu_history, cpu_col);
-            cx += spark_w;
-            drew_prev = true;
+    // --- Pre-measure Capsule 4: Greeting ---
+    let greeting = time_of_day_greeting();
+    let (gr_tw, _) = surface.measure_text(&greeting, theme.font_family, font_main, false);
+    let mut cap_greet_w = if inner.config.show_greeting {
+        pad + 6.0 * s + 8.0 * s + gr_tw + pad
+    } else {
+        0.0
+    };
+
+    // --- Pre-measure Capsule 6: Right Controls & Clock ---
+    let (date_opt, time_str) = format_clock_parts(&inner.config);
+    let (time_w, _) = surface.measure_text(&time_str, theme.font_family, font_main, true);
+    let date_w = date_opt
+        .as_ref()
+        .map(|d| surface.measure_text(d, theme.font_family, font_sub, false).0)
+        .unwrap_or(0.0);
+
+    let bat_pct = if inner.config.show_battery {
+        inner.stats.battery_percent
+    } else {
+        None
+    };
+    let bat_txt = bat_pct.map(|b| format!("{}%", b)).unwrap_or_default();
+    let bat_tw = if bat_pct.is_some() {
+        surface.measure_text(&bat_txt, theme.font_family, font_sub, false).0
+    } else {
+        0.0
+    };
+
+    let net_d = format!("↓{}", format_net_rate(inner.stats.net_down_bps));
+    let net_u = format!("↑{}", format_net_rate(inner.stats.net_up_bps));
+    let (net_dw, _) = surface.measure_text(&net_d, theme.font_family, font_sub, false);
+    let (net_uw, _) = surface.measure_text(&net_u, theme.font_family, font_sub, false);
+    let mut show_net_cap = inner.config.show_network;
+    let net_block_w = net_dw + 8.0 * s + net_uw + 12.0 * s;
+
+    let compute_right_w = |include_net: bool| -> f32 {
+        let mut rw = pad * 2.0;
+        if include_net {
+            rw += net_block_w;
         }
-
-        if inner.config.show_ram {
-            if drew_prev {
-                cx += 8.0 * s;
-                surface.draw_line(cx, iy + 9.0 * s, cx, iy + ih - 9.0 * s, 1.0, with_alpha(theme.border, 0.5));
-                cx += 8.0 * s;
-            }
-            let ram_col = if inner.stats.ram_percent >= 85 {
-                theme.danger
-            } else if inner.stats.ram_percent >= 70 {
-                theme.warn
-            } else {
-                theme.accent_alt
-            };
-            surface.draw_ring_gauge(
-                cx + ring_r,
-                iy + ih * 0.5,
-                ring_r,
-                2.4 * s,
-                (inner.stats.ram_percent as f32) / 100.0,
-                with_alpha(theme.surface, 0.9),
-                ram_col,
-            );
-            cx += ring_d + 6.0 * s;
-            surface.draw_text(
-                &ram_txt,
-                cx,
-                iy,
-                ram_pct_w + 2.0,
-                ih,
-                theme.font_family,
-                small_font,
-                true,
-                theme.text,
-                TextAlign::Left,
-            );
-            cx += ram_pct_w + 4.0 * s;
-            surface.draw_text(
-                &ram_gb_txt,
-                cx,
-                iy,
-                ram_gb_w + 2.0,
-                ih,
-                theme.font_family,
-                small_font - 0.5 * s,
-                false,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            cx += ram_gb_w;
-            drew_prev = true;
+        if inner.config.show_volume {
+            rw += icon_btn_w + 4.0 * s;
         }
-
-        if inner.config.show_disk {
-            if drew_prev {
-                cx += 8.0 * s;
-                surface.draw_line(cx, iy + 9.0 * s, cx, iy + ih - 9.0 * s, 1.0, with_alpha(theme.border, 0.5));
-                cx += 8.0 * s;
-            }
-            let disk_col = if inner.stats.disk_used_percent >= 90.0 {
-                theme.danger
-            } else if inner.stats.disk_used_percent >= 80.0 {
-                theme.warn
-            } else {
-                theme.good
-            };
-            surface.draw_ring_gauge(
-                cx + ring_r,
-                iy + ih * 0.5,
-                ring_r,
-                2.4 * s,
-                inner.stats.disk_used_percent / 100.0,
-                with_alpha(theme.surface, 0.9),
-                disk_col,
-            );
-            cx += ring_d + 6.0 * s;
-            surface.draw_text(
-                &disk_txt,
-                cx,
-                iy,
-                disk_txt_w + 2.0,
-                ih,
-                theme.font_family,
-                small_font,
-                false,
-                theme.text_muted,
-                TextAlign::Left,
-            );
+        if bat_pct.is_some() {
+            rw += 18.0 * s + 5.0 * s + bat_tw + 8.0 * s;
         }
-
-        i1_w
-    } else {
-        0.0
-    };
-
-    // -------------------------------------------------------------------------
-    // Pre-measure & draw ISLAND 4 (Right: Net + Vol + Bat + Clock + Game + ⚙)
-    // -------------------------------------------------------------------------
-    let settings_w = 30.0 * s;
-    let game_lbl = if inner.game_mode { "GAME" } else { "Game" };
-    let (gw, _) = surface.measure_text(game_lbl, theme.font_family, small_font, inner.game_mode);
-    let game_w = (gw + 14.0 * s).max(46.0 * s);
-
-    let clock_str = format_clock(&inner.config);
-    let (clock_w, _) = surface.measure_text(&clock_str, theme.font_family, font_size, true);
-
-    let (bat_str, bat_w, bat_col) = if inner.config.show_battery {
-        if let Some(bat) = inner.stats.battery_percent {
-            let lbl = if inner.stats.battery_charging {
-                format!("⚡{}%", bat)
-            } else {
-                format!("{}%", bat)
-            };
-            let (bw, _) = surface.measure_text(&lbl, theme.font_family, small_font, true);
-            let col = if inner.stats.battery_charging || bat >= 40 {
-                theme.good
-            } else if bat >= 20 {
-                theme.warn
-            } else {
-                theme.danger
-            };
-            (Some(lbl), bw + 4.0 * s, col)
-        } else {
-            (None, 0.0, theme.good)
+        if include_net || inner.config.show_volume || bat_pct.is_some() {
+            rw += 9.0 * s; // hair divider
         }
-    } else {
-        (None, 0.0, theme.good)
+        if date_w > 0.0 {
+            rw += date_w + 7.0 * s;
+        }
+        rw += time_w + 10.0 * s; // hair divider after clock
+        rw += icon_btn_w + 2.0 * s + icon_btn_w; // Game + Settings
+        rw
     };
 
-    let (vol_str, vol_w) = if inner.config.show_volume {
-        let lbl = if inner.stats.volume_muted {
-            "Muted".to_string()
-        } else if let Some(v) = inner.stats.volume_percent {
-            format!("Vol {}%", v)
-        } else {
-            "Vol --".to_string()
-        };
-        let (vw, _) = surface.measure_text(&lbl, theme.font_family, small_font, false);
-        (Some(lbl), (vw + 14.0 * s).max(52.0 * s))
-    } else {
-        (None, 0.0)
-    };
-
-    let (net_down_str, net_up_str, net_down_w, net_up_w) = if inner.config.show_network {
-        let d = format!("↓{}", format_net_rate(inner.stats.net_down_bps));
-        let u = format!("↑{}", format_net_rate(inner.stats.net_up_bps));
-        let (dw, _) = surface.measure_text(&d, theme.font_family, small_font, false);
-        let (uw, _) = surface.measure_text(&u, theme.font_family, small_font, false);
-        (Some(d), Some(u), dw + 2.0, uw + 2.0)
-    } else {
-        (None, None, 0.0, 0.0)
-    };
-
-    let net_gap = 10.0 * s;
-    let elem_gap = 8.0 * s;
-    let mut i4_w = ip * 2.0 + settings_w + elem_gap + game_w + elem_gap + clock_w + 4.0 * s;
-    if bat_str.is_some() {
-        i4_w += elem_gap + bat_w;
-    }
-    if vol_str.is_some() {
-        i4_w += elem_gap + vol_w;
-    }
-    if net_down_str.is_some() {
-        i4_w += elem_gap + net_down_w + net_gap + net_up_w + 6.0 * s;
+    // --- Pre-measure Capsule 5: App Dock ---
+    let app_icon_sz = (pill_h - 14.0 * s).clamp(18.0 * s, 23.0 * s);
+    let app_slot_w = 34.0 * s;
+    let app_gap = 4.0 * s;
+    let mut dock_base_w = pad * 2.0 + icon_btn_w;
+    if inner.config.show_folders {
+        dock_base_w += 3.0 * s + icon_btn_w;
     }
 
-    let i4_x = (w - i4_w).max(0.0);
-    draw_island_glass(surface, i4_x, iy, i4_w, ih, ir, &theme, inner.any_maximized);
+    let max_bar_w = (w - 12.0 * s).max(400.0);
+    let mut cap_right_w = compute_right_w(show_net_cap);
 
-    let mut rx = w - ip;
-
-    // Settings icon pill
-    rx -= settings_w;
-    surface.draw_pill_button(
-        rx,
-        pill_y,
-        settings_w,
-        pill_h,
-        "⚙",
-        false,
-        inner.hovered_id == Some(BTN_SETTINGS),
-        &theme,
-        font_size,
-    );
-    inner
-        .hit_rects
-        .push(HitRect::new(BTN_SETTINGS, rx, pill_y, settings_w, pill_h));
-    rx -= elem_gap;
-
-    // Game pill
-    rx -= game_w;
-    surface.draw_pill_button(
-        rx,
-        pill_y,
-        game_w,
-        pill_h,
-        game_lbl,
-        inner.game_mode,
-        inner.hovered_id == Some(BTN_GAME),
-        &theme,
-        small_font,
-    );
-    inner
-        .hit_rects
-        .push(HitRect::new(BTN_GAME, rx, pill_y, game_w, pill_h));
-    rx -= elem_gap;
-
-    // Clock
-    rx -= clock_w + 4.0 * s;
-    surface.draw_text(
-        &clock_str,
-        rx,
-        iy,
-        clock_w + 4.0 * s,
-        ih,
-        theme.font_family,
-        font_size,
-        true,
-        theme.text,
-        TextAlign::Center,
-    );
-
-    // Battery
-    if let Some(ref b_lbl) = bat_str {
-        rx -= elem_gap + bat_w;
-        surface.draw_text(
-            b_lbl,
-            rx,
-            iy,
-            bat_w,
-            ih,
-            theme.font_family,
-            small_font,
-            true,
-            bat_col,
-            TextAlign::Center,
-        );
-    }
-
-    // Volume (subtle muted styling!)
-    if let Some(ref v_lbl) = vol_str {
-        rx -= elem_gap + vol_w;
-        draw_muted_vol_pill_layered(
-            surface,
-            rx,
-            pill_y,
-            vol_w,
-            pill_h,
-            v_lbl,
-            inner.stats.volume_muted,
-            inner.hovered_id == Some(BTN_VOLUME),
-            &theme,
-            small_font,
-        );
-        inner
-            .hit_rects
-            .push(HitRect::new(BTN_VOLUME, rx, pill_y, vol_w, pill_h));
-    }
-
-    // Live Net (generous 10px gap between down and up!)
-    if let (Some(ref d_lbl), Some(ref u_lbl)) = (net_down_str, net_up_str) {
-        rx -= elem_gap;
-        surface.draw_line(
-            rx + 2.0 * s,
-            iy + 9.0 * s,
-            rx + 2.0 * s,
-            iy + ih - 9.0 * s,
-            1.0,
-            with_alpha(theme.border, 0.5),
-        );
-        rx -= 6.0 * s + net_up_w;
-        surface.draw_text(
-            u_lbl,
-            rx,
-            iy,
-            net_up_w,
-            ih,
-            theme.font_family,
-            small_font,
-            false,
-            theme.text_muted,
-            TextAlign::Left,
-        );
-        rx -= net_gap + net_down_w;
-        surface.draw_text(
-            d_lbl,
-            rx,
-            iy,
-            net_down_w,
-            ih,
-            theme.font_family,
-            small_font,
-            false,
-            theme.text_muted,
-            TextAlign::Left,
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // ISLAND 3 (Center App Dock) & ISLAND 2 (Greeting Pill — smart fit!)
-    // -------------------------------------------------------------------------
-    let avail_left = if i1_right > 0.0 {
-        i1_right + island_gap
-    } else {
-        0.0
-    };
-    let avail_right = (i4_x - island_gap).max(avail_left);
-    let avail_mid = (avail_right - avail_left).max(0.0);
-
-    let search_w = 32.0 * s;
-    let folder_w = if inner.config.show_folders { 32.0 * s } else { 0.0 };
-    let app_gap = 5.0 * s;
-    let icon_pill_w = 34.0 * s;
-    let icon_sz = (pill_h - 8.0 * s).clamp(16.0 * s, 22.0 * s);
-
-    // Determine how many apps fit cleanly in Island 3
-    let base_dock_w = ip * 2.0
-        + search_w
-        + if folder_w > 0.0 { app_gap + folder_w } else { 0.0 };
-
-    let mut dock_apps_w = 0.0f32;
-    let mut visible_apps: Vec<(usize, f32)> = Vec::new();
-    let max_dock_w = avail_mid.max(base_dock_w);
-
-    if inner.config.show_apps && !inner.apps.is_empty() {
-        let div_extra = 12.0 * s;
-        for (idx, app) in inner.apps.iter().enumerate() {
-            let pw = if inner.config.icon_only_apps {
-                icon_pill_w
+    // Measure desired apps
+    let mut app_widths: Vec<f32> = Vec::new();
+    if inner.config.show_apps {
+        for app in &inner.apps {
+            let aw = if inner.config.icon_only_apps {
+                app_slot_w
             } else {
                 let (tw, _) =
-                    surface.measure_text(&app.title, theme.font_family, small_font, app.is_active);
-                (tw + icon_sz + 20.0 * s).clamp(72.0 * s, 132.0 * s)
+                    surface.measure_text(&app.title, theme.font_family, font_sub, app.is_active);
+                (tw + app_icon_sz + 18.0 * s).clamp(72.0 * s, 128.0 * s)
             };
-            let next_w = dock_apps_w
-                + if visible_apps.is_empty() { div_extra } else { app_gap }
-                + pw;
-            if base_dock_w + next_w > max_dock_w {
-                break;
-            }
-            dock_apps_w = next_w;
-            visible_apps.push((idx, pw));
+            app_widths.push(aw);
         }
     }
 
-    let i3_w = (base_dock_w + dock_apps_w).min(avail_mid);
-    let ideal_center_x = (w - i3_w) * 0.5;
-    let i3_x = ideal_center_x.clamp(avail_left, (avail_right - i3_w).max(avail_left));
+    let calc_total = |greet_w: f32, right_w: f32, apps_slice: &[f32]| -> (f32, f32) {
+        let dock_w = if apps_slice.is_empty() {
+            dock_base_w
+        } else {
+            dock_base_w
+                + 11.0 * s
+                + apps_slice.iter().sum::<f32>()
+                + app_gap * (apps_slice.len().saturating_sub(1) as f32)
+        };
+        let caps = [cap_cpu_w, cap_ram_w, cap_disk_w, greet_w, dock_w, right_w];
+        let count = caps.iter().filter(|&&c| c > 0.0).count();
+        let total = caps.iter().sum::<f32>() + cap_gap * (count.saturating_sub(1) as f32);
+        (total, dock_w)
+    };
 
-    // Island 2 (Greeting Pill) — only if it fits cleanly between Island 1 and Island 3!
-    if inner.config.show_greeting {
-        let greeting = time_of_day_greeting();
-        let (gr_tw, _) = surface.measure_text(&greeting, theme.font_family, small_font, false);
-        let i2_w = ip + 8.0 * s + 8.0 * s + gr_tw + ip;
-        if avail_left + i2_w + island_gap <= i3_x {
-            draw_island_glass(surface, avail_left, iy, i2_w, ih, ir, &theme, inner.any_maximized);
-            surface.draw_circle(avail_left + ip + 4.0 * s, iy + ih * 0.5, 4.0 * s, theme.good);
-            surface.draw_text(
-                &greeting,
-                avail_left + ip + 16.0 * s,
-                iy,
-                gr_tw + 2.0,
-                ih,
-                theme.font_family,
-                small_font,
-                false,
-                theme.text,
-                TextAlign::Left,
-            );
-        }
+    // Smart responsive fit: hide Greeting -> hide Net -> trim app count so ZERO overlap ever!
+    let mut visible_app_count = app_widths.len();
+    let (mut total_w, mut cap_dock_w) = calc_total(cap_greet_w, cap_right_w, &app_widths[..visible_app_count]);
+    if total_w > max_bar_w && cap_greet_w > 0.0 {
+        cap_greet_w = 0.0;
+        let res = calc_total(cap_greet_w, cap_right_w, &app_widths[..visible_app_count]);
+        total_w = res.0;
+        cap_dock_w = res.1;
+    }
+    if total_w > max_bar_w && show_net_cap {
+        show_net_cap = false;
+        cap_right_w = compute_right_w(false);
+        let res = calc_total(cap_greet_w, cap_right_w, &app_widths[..visible_app_count]);
+        total_w = res.0;
+        cap_dock_w = res.1;
+    }
+    while total_w > max_bar_w && visible_app_count > 1 {
+        visible_app_count -= 1;
+        let res = calc_total(cap_greet_w, cap_right_w, &app_widths[..visible_app_count]);
+        total_w = res.0;
+        cap_dock_w = res.1;
     }
 
-    // Draw Island 3 (Center App Dock)
-    if i3_w >= search_w + ip {
-        draw_island_glass(surface, i3_x, iy, i3_w, ih, ir, &theme, inner.any_maximized);
-        let mut dx = i3_x + ip;
+    // Symmetrically center the entire floating capsule row!
+    let mut x = ((w - total_w) * 0.5).max(6.0 * s);
+    let cy = pill_y + pill_h * 0.5;
 
-        // ⌘ Apps icon button
-        surface.draw_pill_button(
-            dx,
+    // 1. CPU Capsule
+    if cap_cpu_w > 0.0 {
+        surface.draw_glass_capsule(x, pill_y, cap_cpu_w, pill_h, pill_r, &theme);
+        let mut cx = x + pad;
+        let cpu_col = if cpu_val >= 85 {
+            theme.danger
+        } else if cpu_val >= 60 {
+            theme.warn
+        } else {
+            theme.accent
+        };
+        surface.draw_icon_cpu(cx + 7.5 * s, cy, 14.0 * s, theme.text_muted);
+        cx += 15.0 * s + 6.0 * s;
+        surface.draw_text(
+            &cpu_txt,
+            cx,
             pill_y,
-            search_w,
+            cpu_tw + 2.0,
             pill_h,
-            "⌘",
+            theme.font_family,
+            font_main,
+            true,
+            theme.text,
+            TextAlign::Left,
+        );
+        cx += cpu_tw + 8.0 * s;
+        let sh = (pill_h - 18.0 * s).clamp(13.0 * s, 18.0 * s);
+        surface.draw_sparkline(cx, cy - sh * 0.5, spark_w, sh, &inner.stats.cpu_history, cpu_col);
+        x += cap_cpu_w + cap_gap;
+    }
+
+    // 2. RAM Capsule
+    if cap_ram_w > 0.0 {
+        surface.draw_glass_capsule(x, pill_y, cap_ram_w, pill_h, pill_r, &theme);
+        let mut cx = x + pad;
+        let ram_col = if inner.stats.ram_percent >= 85 {
+            theme.danger
+        } else if inner.stats.ram_percent >= 70 {
+            theme.warn
+        } else {
+            theme.accent_alt
+        };
+        surface.draw_ring_gauge(
+            cx + ring_r,
+            cy,
+            ring_r,
+            2.1 * s,
+            (inner.stats.ram_percent as f32) / 100.0,
+            ring_track(),
+            ram_col,
+        );
+        cx += ring_r * 2.0 + 7.0 * s;
+        surface.draw_text(
+            &ram_pct_txt,
+            cx,
+            pill_y,
+            ram_w1 + 2.0,
+            pill_h,
+            theme.font_family,
+            font_main,
+            true,
+            theme.text,
+            TextAlign::Left,
+        );
+        cx += ram_w1 + 5.0 * s;
+        surface.draw_text(
+            &ram_gb_txt,
+            cx,
+            pill_y,
+            ram_w2 + 2.0,
+            pill_h,
+            theme.font_family,
+            font_sub,
             false,
-            inner.hovered_id == Some(BTN_SEARCH),
-            &theme,
-            font_size + 1.0 * s,
+            theme.text_muted,
+            TextAlign::Left,
+        );
+        x += cap_ram_w + cap_gap;
+    }
+
+    // 3. Disk Capsule
+    if cap_disk_w > 0.0 {
+        surface.draw_glass_capsule(x, pill_y, cap_disk_w, pill_h, pill_r, &theme);
+        let mut cx = x + pad;
+        let disk_col = if inner.stats.disk_used_percent >= 90.0 {
+            theme.danger
+        } else if inner.stats.disk_used_percent >= 80.0 {
+            theme.warn
+        } else {
+            theme.good
+        };
+        surface.draw_ring_gauge(
+            cx + ring_r,
+            cy,
+            ring_r,
+            2.1 * s,
+            inner.stats.disk_used_percent / 100.0,
+            ring_track(),
+            disk_col,
+        );
+        cx += ring_r * 2.0 + 7.0 * s;
+        surface.draw_text(
+            &disk_gb_txt,
+            cx,
+            pill_y,
+            disk_w1 + 2.0,
+            pill_h,
+            theme.font_family,
+            font_main,
+            true,
+            theme.text,
+            TextAlign::Left,
+        );
+        cx += disk_w1 + 4.0 * s;
+        surface.draw_text(
+            disk_sub_txt,
+            cx,
+            pill_y,
+            disk_w2 + 2.0,
+            pill_h,
+            theme.font_family,
+            font_sub,
+            false,
+            theme.text_muted,
+            TextAlign::Left,
+        );
+        x += cap_disk_w + cap_gap;
+    }
+
+    // 4. Greeting Capsule
+    if cap_greet_w > 0.0 {
+        surface.draw_glass_capsule(x, pill_y, cap_greet_w, pill_h, pill_r, &theme);
+        surface.draw_circle(x + pad + 3.0 * s, cy, 3.2 * s, theme.good);
+        surface.draw_text(
+            &greeting,
+            x + pad + 14.0 * s,
+            pill_y,
+            gr_tw + 2.0,
+            pill_h,
+            theme.font_family,
+            font_main,
+            false,
+            theme.text,
+            TextAlign::Left,
+        );
+        x += cap_greet_w + cap_gap;
+    }
+
+    // 5. App Dock Capsule (Zero nested boxes — soft hover wash + glowing bottom dot!)
+    surface.draw_glass_capsule(x, pill_y, cap_dock_w, pill_h, pill_r, &theme);
+    let mut dx = x + pad;
+
+    // Apps launcher vector icon
+    if inner.hovered_id == Some(BTN_SEARCH) {
+        surface.fill_rounded_rect(dx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, hover_wash());
+    }
+    surface.draw_icon_apps(
+        dx + icon_btn_w * 0.5,
+        cy,
+        icon_sz,
+        if inner.hovered_id == Some(BTN_SEARCH) { theme.accent } else { theme.text },
+    );
+    inner
+        .hit_rects
+        .push(HitRect::new(BTN_SEARCH, dx, icon_btn_y, icon_btn_w, icon_btn_h));
+    dx += icon_btn_w;
+
+    // Folder Stacks vector icon
+    if inner.config.show_folders {
+        dx += 3.0 * s;
+        if inner.hovered_id == Some(BTN_FOLDERS) {
+            surface.fill_rounded_rect(dx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, hover_wash());
+        }
+        surface.draw_icon_folder(
+            dx + icon_btn_w * 0.5,
+            cy,
+            icon_sz,
+            if inner.hovered_id == Some(BTN_FOLDERS) { theme.accent } else { theme.text_muted },
         );
         inner
             .hit_rects
-            .push(HitRect::new(BTN_SEARCH, dx, pill_y, search_w, pill_h));
-        dx += search_w;
+            .push(HitRect::new(BTN_FOLDERS, dx, icon_btn_y, icon_btn_w, icon_btn_h));
+        dx += icon_btn_w;
+    }
 
-        // Folder stack button
-        if folder_w > 0.0 {
-            dx += app_gap;
-            surface.draw_pill_button(
-                dx,
-                pill_y,
-                folder_w,
-                pill_h,
-                "📁",
-                false,
-                inner.hovered_id == Some(BTN_FOLDERS),
-                &theme,
-                font_size,
-            );
-            inner
-                .hit_rects
-                .push(HitRect::new(BTN_FOLDERS, dx, pill_y, folder_w, pill_h));
-            dx += folder_w;
-        }
+    // Open Apps
+    if visible_app_count > 0 {
+        dx += 5.0 * s;
+        surface.draw_line(dx, pill_y + 9.0 * s, dx, pill_y + pill_h - 9.0 * s, 1.0, hair_divider());
+        dx += 6.0 * s;
 
-        if !visible_apps.is_empty() {
-            dx += 6.0 * s;
-            surface.draw_line(
-                dx,
-                iy + 9.0 * s,
-                dx,
-                iy + ih - 9.0 * s,
-                1.0,
-                with_alpha(theme.border, 0.5),
-            );
-            dx += 6.0 * s;
+        for idx in 0..visible_app_count {
+            let app = &inner.apps[idx];
+            let aw = app_widths[idx];
+            let hit_id = BTN_APP_BASE + (idx as u32);
+            let hovered = inner.hovered_id == Some(hit_id);
 
-            for (app_idx, pw) in visible_apps {
-                let app = &inner.apps[app_idx];
-                let hit_id = BTN_APP_BASE + (app_idx as u32);
-                let hovered = inner.hovered_id == Some(hit_id);
-                let pr = (theme.corner_radius * 0.5 * s).clamp(5.0, pill_h * 0.5);
+            if hovered {
+                surface.fill_rounded_rect(dx, icon_btn_y, aw, icon_btn_h, 8.0 * s, hover_wash());
+            } else if app.is_active {
+                surface.fill_rounded_rect(dx, icon_btn_y, aw, icon_btn_h, 8.0 * s, active_wash());
+            }
 
-                if app.is_active || hovered {
-                    let bg = if app.is_active {
-                        with_alpha(theme.surface, 0.92)
-                    } else {
-                        with_alpha(theme.surface, 0.65)
-                    };
-                    surface.fill_rounded_rect(dx, pill_y, pw, pill_h, pr, bg);
-                    if app.is_active {
-                        surface.stroke_rounded_rect(dx, pill_y, pw, pill_h, pr, 1.0, with_alpha(theme.accent, 0.75));
-                    }
-                }
-
-                if inner.config.icon_only_apps {
-                    let ix = dx + (pw - icon_sz) * 0.5;
-                    let iy_icon = pill_y + (pill_h - icon_sz) * 0.5 - if app.is_active { 1.0 * s } else { 0.0 };
-                    let drew = surface.draw_window_icon(app.hwnd, ix, iy_icon, icon_sz);
-                    if !drew {
-                        let mono: String = app.title.chars().take(2).collect();
-                        surface.draw_text(
-                            &mono,
-                            dx,
-                            pill_y,
-                            pw,
-                            pill_h,
-                            theme.font_family,
-                            small_font,
-                            app.is_active,
-                            if app.is_minimized { theme.text_muted } else { theme.text },
-                            TextAlign::Center,
-                        );
-                    }
-                    if app.is_active {
-                        surface.draw_circle(dx + pw * 0.5, pill_y + pill_h - 2.5 * s, 2.2 * s, theme.accent);
-                    }
-                } else {
-                    let ix = dx + 6.0 * s;
-                    let iy_icon = pill_y + (pill_h - icon_sz) * 0.5;
-                    let drew = surface.draw_window_icon(app.hwnd, ix, iy_icon, icon_sz);
-                    let tx = if drew { ix + icon_sz + 5.0 * s } else { dx + 7.0 * s };
+            if inner.config.icon_only_apps {
+                let ix = dx + (aw - app_icon_sz) * 0.5;
+                let iy_i = cy - app_icon_sz * 0.5 - if app.is_active { 1.2 * s } else { 0.0 };
+                let drew = surface.draw_window_icon(app.hwnd, ix, iy_i, app_icon_sz);
+                if !drew {
+                    let mono: String = app.title.chars().take(2).collect();
                     surface.draw_text(
-                        &app.title,
-                        tx,
+                        &mono,
+                        dx,
                         pill_y,
-                        (dx + pw - tx - 6.0 * s).max(1.0),
+                        aw,
                         pill_h,
                         theme.font_family,
-                        small_font,
+                        font_sub,
                         app.is_active,
-                        if app.is_minimized && !app.is_active { theme.text_muted } else { theme.text },
-                        TextAlign::Left,
+                        if app.is_minimized { theme.text_muted } else { theme.text },
+                        TextAlign::Center,
                     );
-                    if app.is_active {
-                        let ind_w = (pw * 0.4).clamp(14.0 * s, 36.0 * s);
-                        surface.fill_rounded_rect(
-                            dx + (pw - ind_w) * 0.5,
-                            pill_y + pill_h - 2.5 * s,
-                            ind_w,
-                            2.2 * s,
-                            1.1 * s,
-                            theme.accent,
-                        );
-                    }
                 }
-
-                inner
-                    .hit_rects
-                    .push(HitRect::new(hit_id, dx, pill_y, pw, pill_h));
-                inner.app_hwnds.push(app.hwnd);
-                dx += pw + app_gap;
+                if app.is_active {
+                    let ind_w = 12.0 * s;
+                    let ind_h = 2.5 * s;
+                    surface.fill_rounded_rect(
+                        dx + (aw - ind_w) * 0.5,
+                        pill_y + pill_h - ind_h - 2.0 * s,
+                        ind_w,
+                        ind_h,
+                        ind_h * 0.5,
+                        theme.accent,
+                    );
+                }
+            } else {
+                let ix = dx + 6.0 * s;
+                let iy_i = cy - app_icon_sz * 0.5;
+                let drew = surface.draw_window_icon(app.hwnd, ix, iy_i, app_icon_sz);
+                let tx = if drew { ix + app_icon_sz + 5.0 * s } else { dx + 7.0 * s };
+                surface.draw_text(
+                    &app.title,
+                    tx,
+                    pill_y,
+                    (dx + aw - tx - 6.0 * s).max(1.0),
+                    pill_h,
+                    theme.font_family,
+                    font_sub,
+                    app.is_active,
+                    if app.is_minimized && !app.is_active { theme.text_muted } else { theme.text },
+                    TextAlign::Left,
+                );
+                if app.is_active {
+                    let ind_w = 16.0 * s;
+                    let ind_h = 2.5 * s;
+                    surface.fill_rounded_rect(
+                        dx + (aw - ind_w) * 0.5,
+                        pill_y + pill_h - ind_h - 2.0 * s,
+                        ind_w,
+                        ind_h,
+                        ind_h * 0.5,
+                        theme.accent,
+                    );
+                }
             }
+
+            inner
+                .hit_rects
+                .push(HitRect::new(hit_id, dx, icon_btn_y, aw, icon_btn_h));
+            inner.app_hwnds.push(app.hwnd);
+            dx += aw + app_gap;
         }
     }
+    x += cap_dock_w + cap_gap;
+
+    // 6. Right System & Controls Capsule (Vector Icons — ZERO nested boxes!)
+    surface.draw_glass_capsule(x, pill_y, cap_right_w, pill_h, pill_r, &theme);
+    let mut rx = x + pad;
+    let mut drew_left_sys = false;
+
+    if show_net_cap {
+        surface.draw_text(&net_d, rx, pill_y, net_dw + 2.0, pill_h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Left);
+        rx += net_dw + 8.0 * s;
+        surface.draw_text(&net_u, rx, pill_y, net_uw + 2.0, pill_h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Left);
+        rx += net_uw + 12.0 * s;
+        drew_left_sys = true;
+    }
+
+    if inner.config.show_volume {
+        if inner.hovered_id == Some(BTN_VOLUME) {
+            surface.fill_rounded_rect(rx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, hover_wash());
+        }
+        surface.draw_icon_volume(
+            rx + icon_btn_w * 0.5,
+            cy,
+            icon_sz,
+            inner.stats.volume_percent.unwrap_or(50),
+            inner.stats.volume_muted,
+            theme.text,
+            theme.warn,
+        );
+        inner
+            .hit_rects
+            .push(HitRect::new(BTN_VOLUME, rx, icon_btn_y, icon_btn_w, icon_btn_h));
+        rx += icon_btn_w + 4.0 * s;
+        drew_left_sys = true;
+    }
+
+    if let Some(bp) = bat_pct {
+        let bat_fill = if inner.stats.battery_charging || bp >= 40 {
+            theme.good
+        } else if bp >= 20 {
+            theme.warn
+        } else {
+            theme.danger
+        };
+        surface.draw_icon_battery(
+            rx + 9.0 * s,
+            cy,
+            16.0 * s,
+            bp,
+            inner.stats.battery_charging,
+            theme.text_muted,
+            bat_fill,
+        );
+        rx += 18.0 * s + 5.0 * s;
+        surface.draw_text(
+            &bat_txt,
+            rx,
+            pill_y,
+            bat_tw + 2.0,
+            pill_h,
+            theme.font_family,
+            font_sub,
+            false,
+            theme.text_muted,
+            TextAlign::Left,
+        );
+        rx += bat_tw + 8.0 * s;
+        drew_left_sys = true;
+    }
+
+    if drew_left_sys {
+        surface.draw_line(rx, pill_y + 9.0 * s, rx, pill_y + pill_h - 9.0 * s, 1.0, hair_divider());
+        rx += 9.0 * s;
+    }
+
+    // Date (muted) + Time (bright bold)
+    if let Some(ref d_str) = date_opt {
+        surface.draw_text(
+            d_str,
+            rx,
+            pill_y,
+            date_w + 2.0,
+            pill_h,
+            theme.font_family,
+            font_sub,
+            false,
+            theme.text_muted,
+            TextAlign::Left,
+        );
+        rx += date_w + 7.0 * s;
+    }
+    surface.draw_text(
+        &time_str,
+        rx,
+        pill_y,
+        time_w + 2.0,
+        pill_h,
+        theme.font_family,
+        font_main,
+        true,
+        theme.text,
+        TextAlign::Left,
+    );
+    rx += time_w + 5.0 * s;
+
+    surface.draw_line(rx, pill_y + 9.0 * s, rx, pill_y + pill_h - 9.0 * s, 1.0, hair_divider());
+    rx += 5.0 * s;
+
+    // Game Mode vector icon
+    if inner.hovered_id == Some(BTN_GAME) {
+        surface.fill_rounded_rect(rx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, hover_wash());
+    } else if inner.game_mode {
+        surface.fill_rounded_rect(rx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, active_wash());
+    }
+    surface.draw_icon_game(
+        rx + icon_btn_w * 0.5,
+        cy,
+        icon_sz,
+        if inner.game_mode { theme.accent } else { theme.text_muted },
+    );
+    inner
+        .hit_rects
+        .push(HitRect::new(BTN_GAME, rx, icon_btn_y, icon_btn_w, icon_btn_h));
+    rx += icon_btn_w + 2.0 * s;
+
+    // Settings vector icon
+    if inner.hovered_id == Some(BTN_SETTINGS) {
+        surface.fill_rounded_rect(rx, icon_btn_y, icon_btn_w, icon_btn_h, 8.0 * s, hover_wash());
+    }
+    surface.draw_icon_settings(
+        rx + icon_btn_w * 0.5,
+        cy,
+        icon_sz,
+        if inner.hovered_id == Some(BTN_SETTINGS) { theme.text } else { theme.text_muted },
+    );
+    inner
+        .hit_rects
+        .push(HitRect::new(BTN_SETTINGS, rx, icon_btn_y, icon_btn_w, icon_btn_h));
 
     let _ = surface.end_draw_and_present(inner.screen_x, inner.screen_y);
 }
 
 // =============================================================================
-// CLASSIC SINGLE-BAR RENDERER (TopPill / TopSlim / BottomDock / BottomSlim)
+// CLASSIC SINGLE-BAR RENDERER (Zero Nested Boxes + Crisp Vector Icons!)
 // =============================================================================
 
 fn paint_bar_hwnd(inner: &mut BarInner) {
@@ -1312,396 +1269,208 @@ fn paint_bar_hwnd(inner: &mut BarInner) {
         surface.draw_line(0.0, 0.5, w, 0.5, 1.0, theme.border);
     }
 
-    let pad_x = 10.0 * s;
-    let pill_h = (h - 10.0 * s).clamp(20.0 * s, 34.0 * s);
-    let pill_y = (h - pill_h) * 0.5;
-    let gap = 6.0 * s;
-    let font_size = (h * 0.30).clamp(11.0 * s, 13.0 * s);
-    let small_font = (font_size - 0.8 * s).max(10.5 * s);
+    let pad_x = 12.0 * s;
+    let cy = h * 0.5;
+    let btn_h = (h - 8.0 * s).clamp(22.0 * s, 32.0 * s);
+    let btn_y = cy - btn_h * 0.5;
+    let icon_btn_w = 30.0 * s;
+    let icon_sz = 14.5 * s;
+    let font_main = (h * 0.30).clamp(11.5 * s, 13.0 * s);
+    let font_sub = (font_main - 1.0 * s).max(10.0 * s);
 
-    // RIGHT CLUSTER
+    // RIGHT CLUSTER (Vector icons, zero nested boxes)
     let mut right_x = w - pad_x;
 
-    let settings_lbl = "⚙ Settings";
-    let (sw, _) = surface.measure_text(settings_lbl, theme.font_family, small_font, false);
-    let settings_w = (sw + 18.0 * s).max(74.0 * s);
-    right_x -= settings_w;
-    surface.draw_pill_button(
-        right_x,
-        pill_y,
-        settings_w,
-        pill_h,
-        settings_lbl,
-        false,
-        inner.hovered_id == Some(BTN_SETTINGS),
-        &theme,
-        small_font,
+    // Settings
+    right_x -= icon_btn_w;
+    if inner.hovered_id == Some(BTN_SETTINGS) {
+        surface.fill_rounded_rect(right_x, btn_y, icon_btn_w, btn_h, 8.0 * s, hover_wash());
+    }
+    surface.draw_icon_settings(right_x + icon_btn_w * 0.5, cy, icon_sz, theme.text_muted);
+    inner
+        .hit_rects
+        .push(HitRect::new(BTN_SETTINGS, right_x, btn_y, icon_btn_w, btn_h));
+    right_x -= 4.0 * s;
+
+    // Game Mode
+    right_x -= icon_btn_w;
+    if inner.hovered_id == Some(BTN_GAME) {
+        surface.fill_rounded_rect(right_x, btn_y, icon_btn_w, btn_h, 8.0 * s, hover_wash());
+    } else if inner.game_mode {
+        surface.fill_rounded_rect(right_x, btn_y, icon_btn_w, btn_h, 8.0 * s, active_wash());
+    }
+    surface.draw_icon_game(
+        right_x + icon_btn_w * 0.5,
+        cy,
+        icon_sz,
+        if inner.game_mode { theme.accent } else { theme.text_muted },
     );
     inner
         .hit_rects
-        .push(HitRect::new(BTN_SETTINGS, right_x, pill_y, settings_w, pill_h));
-    right_x -= gap;
+        .push(HitRect::new(BTN_GAME, right_x, btn_y, icon_btn_w, btn_h));
+    right_x -= 6.0 * s;
 
-    let game_lbl = if inner.game_mode { "GAME ON" } else { "Game" };
-    let (gw, _) = surface.measure_text(game_lbl, theme.font_family, small_font, inner.game_mode);
-    let game_w = (gw + 16.0 * s).max(52.0 * s);
-    right_x -= game_w;
-    surface.draw_pill_button(
-        right_x,
-        pill_y,
-        game_w,
-        pill_h,
-        game_lbl,
-        inner.game_mode,
-        inner.hovered_id == Some(BTN_GAME),
-        &theme,
-        small_font,
-    );
-    inner
-        .hit_rects
-        .push(HitRect::new(BTN_GAME, right_x, pill_y, game_w, pill_h));
-    right_x -= gap;
-
+    // Volume
     if inner.config.show_volume {
-        let vol_lbl = if inner.stats.volume_muted {
-            "Muted".to_string()
-        } else if let Some(v) = inner.stats.volume_percent {
-            format!("Vol {}%", v)
-        } else {
-            "Vol --".to_string()
-        };
-        let (vw, _) = surface.measure_text(&vol_lbl, theme.font_family, small_font, false);
-        let vol_w = (vw + 16.0 * s).max(56.0 * s);
-        right_x -= vol_w;
-        draw_muted_vol_pill_hwnd(
-            surface,
-            right_x,
-            pill_y,
-            vol_w,
-            pill_h,
-            &vol_lbl,
+        right_x -= icon_btn_w;
+        if inner.hovered_id == Some(BTN_VOLUME) {
+            surface.fill_rounded_rect(right_x, btn_y, icon_btn_w, btn_h, 8.0 * s, hover_wash());
+        }
+        surface.draw_icon_volume(
+            right_x + icon_btn_w * 0.5,
+            cy,
+            icon_sz,
+            inner.stats.volume_percent.unwrap_or(50),
             inner.stats.volume_muted,
-            inner.hovered_id == Some(BTN_VOLUME),
-            &theme,
-            small_font,
+            theme.text,
+            theme.warn,
         );
         inner
             .hit_rects
-            .push(HitRect::new(BTN_VOLUME, right_x, pill_y, vol_w, pill_h));
-        right_x -= gap;
+            .push(HitRect::new(BTN_VOLUME, right_x, btn_y, icon_btn_w, btn_h));
+        right_x -= 8.0 * s;
     }
 
-    let mut telemetry_items: Vec<(String, D2D1_COLOR_F, bool)> = Vec::new();
+    // Battery
     if inner.config.show_battery {
-        if let Some(bat) = inner.stats.battery_percent {
-            let lbl = if inner.stats.battery_charging {
-                format!("⚡{}%", bat)
-            } else {
-                format!("BAT {}%", bat)
-            };
-            let col = if inner.stats.battery_charging || bat >= 40 {
+        if let Some(bp) = inner.stats.battery_percent {
+            let bat_txt = format!("{}%", bp);
+            let (bw, _) = surface.measure_text(&bat_txt, theme.font_family, font_sub, false);
+            let bat_fill = if inner.stats.battery_charging || bp >= 40 {
                 theme.good
-            } else if bat >= 20 {
+            } else if bp >= 20 {
                 theme.warn
             } else {
                 theme.danger
             };
-            telemetry_items.push((lbl, col, true));
+            right_x -= bw + 2.0;
+            surface.draw_text(&bat_txt, right_x, 0.0, bw + 2.0, h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Left);
+            right_x -= 22.0 * s;
+            surface.draw_icon_battery(right_x + 9.0 * s, cy, 16.0 * s, bp, inner.stats.battery_charging, theme.text_muted, bat_fill);
+            right_x -= 10.0 * s;
         }
     }
+
+    // Divider before telemetry
+    surface.draw_line(right_x, btn_y + 4.0 * s, right_x, btn_y + btn_h - 4.0 * s, 1.0, hair_divider());
+    right_x -= 10.0 * s;
+
+    // Telemetry chips (Disk, RAM, CPU, Net)
     if inner.config.show_disk {
-        telemetry_items.push((
-            format!("SSD {:.0}G", inner.stats.disk_free_gb),
-            theme.text_muted,
-            false,
-        ));
+        let lbl = format!("SSD {:.0}G", inner.stats.disk_free_gb);
+        let (tw, _) = surface.measure_text(&lbl, theme.font_family, font_sub, false);
+        right_x -= tw + 8.0 * s;
+        surface.draw_text(&lbl, right_x, 0.0, tw + 8.0 * s, h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Center);
     }
     if inner.config.show_ram {
-        let col = if inner.stats.ram_percent >= 85 {
-            theme.danger
-        } else if inner.stats.ram_percent >= 70 {
-            theme.warn
-        } else {
-            theme.text_muted
-        };
-        telemetry_items.push((format!("RAM {}%", inner.stats.ram_percent), col, false));
+        let lbl = format!("RAM {}%", inner.stats.ram_percent);
+        let (tw, _) = surface.measure_text(&lbl, theme.font_family, font_sub, false);
+        right_x -= tw + 10.0 * s;
+        surface.draw_text(&lbl, right_x, 0.0, tw + 10.0 * s, h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Center);
     }
     if inner.config.show_cpu {
-        let cpu = inner.stats.cpu_percent.round() as u32;
-        let col = if cpu >= 85 {
-            theme.danger
-        } else if cpu >= 60 {
-            theme.warn
-        } else {
-            theme.accent
-        };
-        telemetry_items.push((format!("CPU {}%", cpu), col, false));
+        let lbl = format!("CPU {:.0}%", inner.stats.cpu_percent);
+        let (tw, _) = surface.measure_text(&lbl, theme.font_family, font_sub, true);
+        right_x -= tw + 10.0 * s;
+        surface.draw_text(&lbl, right_x, 0.0, tw + 10.0 * s, h, theme.font_family, font_sub, true, theme.text, TextAlign::Center);
+    }
+    if inner.config.show_network {
+        let u = format!("↑{}", format_net_rate(inner.stats.net_up_bps));
+        let d = format!("↓{}", format_net_rate(inner.stats.net_down_bps));
+        let (uw, _) = surface.measure_text(&u, theme.font_family, font_sub, false);
+        let (dw, _) = surface.measure_text(&d, theme.font_family, font_sub, false);
+        right_x -= uw + 4.0 * s;
+        surface.draw_text(&u, right_x, 0.0, uw + 4.0 * s, h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Left);
+        right_x -= 10.0 * s + dw + 4.0 * s;
+        surface.draw_text(&d, right_x, 0.0, dw + 4.0 * s, h, theme.font_family, font_sub, false, theme.text_muted, TextAlign::Left);
+        right_x -= 8.0 * s;
     }
 
-    let mut any_telemetry = !telemetry_items.is_empty() || inner.config.show_network;
-    if any_telemetry {
-        let div_x = right_x - 2.0 * s;
-        surface.draw_line(
-            div_x,
-            pill_y + 4.0 * s,
-            div_x,
-            pill_y + pill_h - 4.0 * s,
-            1.0,
-            theme.border,
-        );
-        right_x = div_x - 8.0 * s;
-
-        for (lbl, col, bold) in telemetry_items {
-            let (tw, _) = surface.measure_text(&lbl, theme.font_family, small_font, bold);
-            let cw = tw + 10.0 * s;
-            right_x -= cw;
-            surface.draw_text(
-                &lbl,
-                right_x,
-                0.0,
-                cw,
-                h,
-                theme.font_family,
-                small_font,
-                bold,
-                col,
-                TextAlign::Center,
-            );
-            right_x -= 4.0 * s;
-        }
-
-        if inner.config.show_network {
-            let u = format!("↑{}", format_net_rate(inner.stats.net_up_bps));
-            let d = format!("↓{}", format_net_rate(inner.stats.net_down_bps));
-            let (uw, _) = surface.measure_text(&u, theme.font_family, small_font, false);
-            let (dw, _) = surface.measure_text(&d, theme.font_family, small_font, false);
-            right_x -= uw + 4.0 * s;
-            surface.draw_text(&u, right_x, 0.0, uw + 4.0 * s, h, theme.font_family, small_font, false, theme.text_muted, TextAlign::Left);
-            right_x -= 10.0 * s + dw + 4.0 * s;
-            surface.draw_text(&d, right_x, 0.0, dw + 4.0 * s, h, theme.font_family, small_font, false, theme.text_muted, TextAlign::Left);
-            right_x -= 6.0 * s;
-        }
-    } else {
-        any_telemetry = false;
-    }
-
-    // CLOCK
-    let clock_str = format_clock(&inner.config);
-    let (clock_tw, _) = surface.measure_text(&clock_str, theme.font_family, font_size, true);
-    let clock_w = clock_tw + 18.0 * s;
+    // CENTER CLOCK
+    let (date_opt, time_str) = format_clock_parts(&inner.config);
+    let clock_full = match date_opt {
+        Some(d) => format!("{}   {}", d, time_str),
+        None => time_str,
+    };
+    let (cw, _) = surface.measure_text(&clock_full, theme.font_family, font_main, true);
+    let clock_w = cw + 16.0 * s;
     let center_x = (w - clock_w) * 0.5;
-    let can_center_clock = !inner.config.show_apps
-        || (center_x + clock_w + 12.0 * s <= right_x && center_x >= 340.0 * s);
-
-    let left_limit_x = if can_center_clock {
-        surface.draw_text(
-            &clock_str,
-            center_x,
-            0.0,
-            clock_w,
-            h,
-            theme.font_family,
-            font_size,
-            true,
-            theme.text,
-            TextAlign::Center,
-        );
-        center_x - 12.0 * s
+    let left_limit_x = if center_x + clock_w + 10.0 * s <= right_x && center_x >= 260.0 * s {
+        surface.draw_text(&clock_full, center_x, 0.0, clock_w, h, theme.font_family, font_main, true, theme.text, TextAlign::Center);
+        center_x - 10.0 * s
     } else {
-        if any_telemetry {
-            let div2 = right_x - 2.0 * s;
-            surface.draw_line(
-                div2,
-                pill_y + 4.0 * s,
-                div2,
-                pill_y + pill_h - 4.0 * s,
-                1.0,
-                theme.border,
-            );
-            right_x = div2 - 8.0 * s;
-        }
         right_x -= clock_w;
-        surface.draw_text(
-            &clock_str,
-            right_x,
-            0.0,
-            clock_w,
-            h,
-            theme.font_family,
-            font_size,
-            true,
-            theme.text,
-            TextAlign::Center,
-        );
-        right_x - 12.0 * s
+        surface.draw_text(&clock_full, right_x, 0.0, clock_w, h, theme.font_family, font_main, true, theme.text, TextAlign::Center);
+        right_x - 10.0 * s
     };
 
     // LEFT CLUSTER
     let mut left_x = pad_x;
-    let search_lbl = "⌘ Apps";
-    let (srw, _) = surface.measure_text(search_lbl, theme.font_family, small_font, true);
-    let search_w = (srw + 16.0 * s).max(62.0 * s);
-    surface.draw_pill_button(
-        left_x,
-        pill_y,
-        search_w,
-        pill_h,
-        search_lbl,
-        false,
-        inner.hovered_id == Some(BTN_SEARCH),
-        &theme,
-        small_font,
-    );
+    if inner.hovered_id == Some(BTN_SEARCH) {
+        surface.fill_rounded_rect(left_x, btn_y, icon_btn_w, btn_h, 8.0 * s, hover_wash());
+    }
+    surface.draw_icon_apps(left_x + icon_btn_w * 0.5, cy, icon_sz, theme.text);
     inner
         .hit_rects
-        .push(HitRect::new(BTN_SEARCH, left_x, pill_y, search_w, pill_h));
-    left_x += search_w + gap;
+        .push(HitRect::new(BTN_SEARCH, left_x, btn_y, icon_btn_w, btn_h));
+    left_x += icon_btn_w + 4.0 * s;
 
     if inner.config.show_folders {
-        let folder_lbl = "Files";
-        let (fw, _) = surface.measure_text(folder_lbl, theme.font_family, small_font, false);
-        let folder_w = (fw + 16.0 * s).max(48.0 * s);
-        if left_x + folder_w < left_limit_x {
-            surface.draw_pill_button(
-                left_x,
-                pill_y,
-                folder_w,
-                pill_h,
-                folder_lbl,
-                false,
-                inner.hovered_id == Some(BTN_FOLDERS),
-                &theme,
-                small_font,
-            );
-            inner
-                .hit_rects
-                .push(HitRect::new(BTN_FOLDERS, left_x, pill_y, folder_w, pill_h));
-            left_x += folder_w + gap;
+        if inner.hovered_id == Some(BTN_FOLDERS) {
+            surface.fill_rounded_rect(left_x, btn_y, icon_btn_w, btn_h, 8.0 * s, hover_wash());
         }
+        surface.draw_icon_folder(left_x + icon_btn_w * 0.5, cy, icon_sz, theme.text_muted);
+        inner
+            .hit_rects
+            .push(HitRect::new(BTN_FOLDERS, left_x, btn_y, icon_btn_w, btn_h));
+        left_x += icon_btn_w + 6.0 * s;
     }
 
-    if inner.config.show_apps && !inner.apps.is_empty() && left_x + 48.0 * s < left_limit_x {
-        surface.draw_line(
-            left_x - 2.0 * s,
-            pill_y + 4.0 * s,
-            left_x - 2.0 * s,
-            pill_y + pill_h - 4.0 * s,
-            1.0,
-            theme.border,
-        );
-        left_x += 6.0 * s;
-
-        let icon_sz = (pill_h - 8.0 * s).clamp(15.0 * s, 20.0 * s);
-        let avail = (left_limit_x - left_x).max(0.0);
-        let count = inner.apps.len();
-        let max_pill_w = 152.0 * s;
-        let min_pill_w = if inner.config.icon_only_apps { 34.0 * s } else { 72.0 * s };
-        let total_gaps = gap * (count.saturating_sub(1) as f32);
-        let per_app_cap = ((avail - total_gaps) / (count as f32)).min(max_pill_w);
-
+    if inner.config.show_apps && !inner.apps.is_empty() && left_x + 40.0 * s < left_limit_x {
+        surface.draw_line(left_x, btn_y + 4.0 * s, left_x, btn_y + btn_h - 4.0 * s, 1.0, hair_divider());
+        left_x += 8.0 * s;
+        let app_icon_sz = (btn_h - 8.0 * s).clamp(16.0 * s, 21.0 * s);
         for (idx, app) in inner.apps.iter().enumerate() {
             let pw = if inner.config.icon_only_apps {
                 34.0 * s
             } else {
-                let (tw, _) =
-                    surface.measure_text(&app.title, theme.font_family, small_font, app.is_active);
-                let desired = (tw + icon_sz + 24.0 * s).clamp(min_pill_w, max_pill_w);
-                desired.min(per_app_cap.max(min_pill_w))
+                let (tw, _) = surface.measure_text(&app.title, theme.font_family, font_sub, app.is_active);
+                (tw + app_icon_sz + 18.0 * s).clamp(72.0 * s, 136.0 * s)
             };
             if left_x + pw > left_limit_x {
                 break;
             }
-
             let hit_id = BTN_APP_BASE + (idx as u32);
             let hovered = inner.hovered_id == Some(hit_id);
-            let pill_r = (theme.corner_radius * 0.55 * s).clamp(4.0, pill_h * 0.5);
-
-            if app.is_active || hovered || !inner.config.icon_only_apps {
-                let bg = if app.is_active || hovered {
-                    theme.surface
-                } else {
-                    with_alpha(theme.surface, theme.surface.a * 0.52)
-                };
-                let border = if app.is_active {
-                    theme.accent
-                } else if hovered {
-                    theme.border
-                } else {
-                    with_alpha(theme.border, theme.border.a * 0.45)
-                };
-                surface.fill_rounded_rect(left_x, pill_y, pw, pill_h, pill_r, bg);
-                surface.stroke_rounded_rect(left_x, pill_y, pw, pill_h, pill_r, 1.0, border);
+            if hovered {
+                surface.fill_rounded_rect(left_x, btn_y, pw, btn_h, 8.0 * s, hover_wash());
+            } else if app.is_active {
+                surface.fill_rounded_rect(left_x, btn_y, pw, btn_h, 8.0 * s, active_wash());
             }
 
             if inner.config.icon_only_apps {
-                let ix = left_x + (pw - icon_sz) * 0.5;
-                let iy_i = pill_y + (pill_h - icon_sz) * 0.5 - if app.is_active { 1.0 * s } else { 0.0 };
-                let drew = surface.draw_window_icon(app.hwnd, ix, iy_i, icon_sz);
+                let ix = left_x + (pw - app_icon_sz) * 0.5;
+                let iy_i = cy - app_icon_sz * 0.5;
+                let drew = surface.draw_window_icon(app.hwnd, ix, iy_i, app_icon_sz);
                 if !drew {
                     let mono: String = app.title.chars().take(2).collect();
-                    surface.draw_text(&mono, left_x, pill_y, pw, pill_h, theme.font_family, small_font, app.is_active, theme.text, TextAlign::Center);
-                }
-                if app.is_active {
-                    surface.draw_circle(left_x + pw * 0.5, pill_y + pill_h - 2.5 * s, 2.2 * s, theme.accent);
+                    surface.draw_text(&mono, left_x, btn_y, pw, btn_h, theme.font_family, font_sub, app.is_active, theme.text, TextAlign::Center);
                 }
             } else {
-                let icon_x = left_x + 7.0 * s;
-                let icon_y = pill_y + (pill_h - icon_sz) * 0.5;
-                let drew_icon = surface.draw_window_icon(app.hwnd, icon_x, icon_y, icon_sz);
-                let text_x = if drew_icon { icon_x + icon_sz + 6.0 * s } else { left_x + 8.0 * s };
-                let text_w = (left_x + pw - text_x - 8.0 * s).max(1.0);
-                surface.draw_text(
-                    &app.title,
-                    text_x,
-                    pill_y,
-                    text_w,
-                    pill_h,
-                    theme.font_family,
-                    small_font,
-                    app.is_active,
-                    if app.is_minimized && !app.is_active { theme.text_muted } else { theme.text },
-                    TextAlign::Left,
-                );
-                if app.is_active {
-                    let ind_w = (pw * 0.44).clamp(16.0 * s, 44.0 * s);
-                    let ind_h = (2.5 * s).max(2.0);
-                    surface.fill_rounded_rect(
-                        left_x + (pw - ind_w) * 0.5,
-                        pill_y + pill_h - ind_h - 1.0,
-                        ind_w,
-                        ind_h,
-                        ind_h * 0.5,
-                        theme.accent,
-                    );
-                }
+                let ix = left_x + 6.0 * s;
+                let iy_i = cy - app_icon_sz * 0.5;
+                let drew = surface.draw_window_icon(app.hwnd, ix, iy_i, app_icon_sz);
+                let tx = if drew { ix + app_icon_sz + 5.0 * s } else { left_x + 7.0 * s };
+                surface.draw_text(&app.title, tx, btn_y, (left_x + pw - tx - 6.0 * s).max(1.0), btn_h, theme.font_family, font_sub, app.is_active, theme.text, TextAlign::Left);
             }
-
-            inner
-                .hit_rects
-                .push(HitRect::new(hit_id, left_x, pill_y, pw, pill_h));
+            if app.is_active {
+                let ind_w = 12.0 * s;
+                surface.fill_rounded_rect(left_x + (pw - ind_w) * 0.5, h - 3.5 * s, ind_w, 2.5 * s, 1.2 * s, theme.accent);
+            }
+            inner.hit_rects.push(HitRect::new(hit_id, left_x, btn_y, pw, btn_h));
             inner.app_hwnds.push(app.hwnd);
-            left_x += pw + gap;
+            left_x += pw + 4.0 * s;
         }
-    }
-
-    if inner.config.show_active_title && left_x + 80.0 * s < left_limit_x {
-        let title = if inner.stats.active_title.trim().is_empty() {
-            "Desktop"
-        } else {
-            inner.stats.active_title.trim()
-        };
-        surface.draw_text(
-            title,
-            left_x + 4.0 * s,
-            0.0,
-            (left_limit_x - left_x - 8.0 * s).max(10.0),
-            h,
-            theme.font_family,
-            small_font,
-            false,
-            theme.text_muted,
-            TextAlign::Left,
-        );
     }
 
     let _ = surface.end_draw();

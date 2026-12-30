@@ -50,6 +50,7 @@ pub struct SystemStats {
     pub ram_percent: u32,
     pub battery_percent: Option<u8>,
     pub battery_charging: bool,
+    #[allow(dead_code)]
     pub active_title: String,
     pub gpu_percent: Option<u32>,
     pub gpu_temp_c: Option<u32>,

@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -17,10 +17,10 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_HIDE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 const MAX_OPEN_APPS: usize = 12;
@@ -386,12 +386,16 @@ impl Drop for TaskbarController {
     }
 }
 
+/// Callback message ID passed to `SHAppBarMessage(ABM_NEW)` on Windows 11.
+pub const WM_APPBAR_CALLBACK: u32 = WM_APP + 50;
+
 /// Manages Win32 Desktop AppBar work-area reservation (`SHAppBarMessage`) so maximized
 /// windows sit cleanly below/above `rustbar` without getting covered. Always unregisters
 /// (`ABM_REMOVE`) on `Drop`.
 pub struct AppBarController {
     registered_hwnd: Option<HWND>,
     last_edge: Option<(bool, (i32, i32, i32, i32), i32)>,
+    last_reserved: Option<(i32, i32, i32, i32)>,
 }
 
 impl Default for AppBarController {
@@ -405,20 +409,24 @@ impl AppBarController {
         Self {
             registered_hwnd: None,
             last_edge: None,
+            last_reserved: None,
         }
     }
 
+    /// Registers/updates the AppBar reserved edge on `monitor_rect` (`(left, top, right, bottom)`).
+    /// Returns the exact reserved screen `RECT` `(left, top, right, bottom)` when active,
+    /// or `None` when disabled/unregistered.
     pub fn update(
         &mut self,
         hwnd: HWND,
         enabled: bool,
         is_top: bool,
         monitor_rect: (i32, i32, i32, i32),
-        height_px: i32,
-    ) {
-        if !enabled || hwnd.0.is_null() || height_px <= 0 {
+        reserve_px: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if !enabled || hwnd.0.is_null() || reserve_px <= 0 {
             self.unregister();
-            return;
+            return None;
         }
 
         if let Some(prev) = self.registered_hwnd {
@@ -431,6 +439,7 @@ impl AppBarController {
             let mut abd = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
                 hWnd: hwnd,
+                uCallbackMessage: WM_APPBAR_CALLBACK,
                 ..Default::default()
             };
             unsafe {
@@ -438,11 +447,12 @@ impl AppBarController {
             }
             self.registered_hwnd = Some(hwnd);
             self.last_edge = None;
+            self.last_reserved = None;
         }
 
-        let desired = (is_top, monitor_rect, height_px);
+        let desired = (is_top, monitor_rect, reserve_px);
         if self.last_edge == Some(desired) {
-            return;
+            return self.last_reserved;
         }
 
         let (mon_l, mon_t, mon_r, mon_b) = monitor_rect;
@@ -451,12 +461,12 @@ impl AppBarController {
                 left: mon_l,
                 top: mon_t,
                 right: mon_r,
-                bottom: mon_t + height_px,
+                bottom: mon_t + reserve_px,
             }
         } else {
             RECT {
                 left: mon_l,
-                top: mon_b - height_px,
+                top: mon_b - reserve_px,
                 right: mon_r,
                 bottom: mon_b,
             }
@@ -465,6 +475,7 @@ impl AppBarController {
         let mut abd = APPBARDATA {
             cbSize: size_of::<APPBARDATA>() as u32,
             hWnd: hwnd,
+            uCallbackMessage: WM_APPBAR_CALLBACK,
             uEdge: if is_top { ABE_TOP } else { ABE_BOTTOM },
             rc,
             ..Default::default()
@@ -473,14 +484,17 @@ impl AppBarController {
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             if is_top {
-                abd.rc.bottom = abd.rc.top + height_px;
+                abd.rc.bottom = abd.rc.top + reserve_px;
             } else {
-                abd.rc.top = abd.rc.bottom - height_px;
+                abd.rc.top = abd.rc.bottom - reserve_px;
             }
             SHAppBarMessage(ABM_SETPOS, &mut abd);
         }
 
+        let reserved = (abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom);
         self.last_edge = Some(desired);
+        self.last_reserved = Some(reserved);
+        Some(reserved)
     }
 
     pub fn unregister(&mut self) {
@@ -495,12 +509,46 @@ impl AppBarController {
             }
         }
         self.last_edge = None;
+        self.last_reserved = None;
     }
 }
 
 impl Drop for AppBarController {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+/// Returns `true` when the mouse cursor is within `trigger_px` of the top or bottom
+/// edge of `monitor_rect` (`(left, top, right, bottom)`), used for optional `auto_hide_bar`.
+pub fn is_cursor_near_bar_edge(
+    monitor_rect: (i32, i32, i32, i32),
+    is_top: bool,
+    trigger_px: i32,
+) -> bool {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    point_near_bar_edge(pt.x, pt.y, monitor_rect, is_top, trigger_px)
+}
+
+pub(crate) fn point_near_bar_edge(
+    px: i32,
+    py: i32,
+    monitor_rect: (i32, i32, i32, i32),
+    is_top: bool,
+    trigger_px: i32,
+) -> bool {
+    let (mon_l, mon_t, mon_r, mon_b) = monitor_rect;
+    if px < mon_l || px > mon_r {
+        return false;
+    }
+    let band = trigger_px.max(1);
+    if is_top {
+        py >= mon_t && py <= mon_t + band
+    } else {
+        py <= mon_b && py >= mon_b - band
     }
 }
 
@@ -642,5 +690,18 @@ mod tests {
         assert!(all.iter().all(|e| !e.name.eq_ignore_ascii_case("desktop.ini")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn point_near_bar_edge_detects_top_and_bottom() {
+        let mon = (0, 0, 1920, 1200);
+        assert!(point_near_bar_edge(500, 0, mon, true, 6));
+        assert!(point_near_bar_edge(500, 6, mon, true, 6));
+        assert!(!point_near_bar_edge(500, 20, mon, true, 6));
+        assert!(!point_near_bar_edge(-10, 2, mon, true, 6));
+
+        assert!(point_near_bar_edge(960, 1200, mon, false, 6));
+        assert!(point_near_bar_edge(960, 1194, mon, false, 6));
+        assert!(!point_near_bar_edge(960, 1180, mon, false, 6));
     }
 }

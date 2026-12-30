@@ -56,7 +56,8 @@ use crate::bar::{
     CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RESET_DEFAULTS, CMD_SET_ACCENT, CMD_SET_HUD_CORNER,
     CMD_SET_POSITION, CMD_SET_THEME, CMD_SNAP_ZONE, CMD_START_COLOR_PICKER, CMD_STEP_HEIGHT,
     CMD_STEP_MARGIN, CMD_STEP_OPACITY, CMD_STEP_RADIUS, CMD_STEP_SNAP_GAP, CMD_TOAST_MESSAGE,
-    CMD_TOGGLE_ACRYLIC, CMD_TOGGLE_ALWAYS_ON_TOP, CMD_TOGGLE_AUTO_GAME, CMD_TOGGLE_BORDERS,
+    CMD_TOGGLE_ACRYLIC, CMD_TOGGLE_ALWAYS_ON_TOP, CMD_TOGGLE_AUTO_GAME, CMD_TOGGLE_AUTO_HIDE,
+    CMD_TOGGLE_BORDERS,
     CMD_TOGGLE_CLOCK_24H, CMD_TOGGLE_CLOCK_SECONDS, CMD_TOGGLE_DYNAMIC_BAR,
     CMD_TOGGLE_ENABLE_CLIPBOARD, CMD_TOGGLE_ENABLE_PICKER, CMD_TOGGLE_ENABLE_SNAP,
     CMD_TOGGLE_ENABLE_TOP, CMD_TOGGLE_FOLDERS, CMD_TOGGLE_FOLDER_SORT, CMD_TOGGLE_GAME_HIDE_BAR,
@@ -82,8 +83,8 @@ use crate::powertools::{
 use crate::render::create_factory;
 use crate::settings::SettingsWindow;
 use crate::taskbar::{
-    activate_or_toggle_window, enumerate_open_windows, set_run_at_startup, AppBarController,
-    TaskbarController,
+    activate_or_toggle_window, enumerate_open_windows, is_cursor_near_bar_edge, set_run_at_startup,
+    AppBarController, TaskbarController,
 };
 use crate::telemetry::{
     adjust_master_volume, enumerate_monitors, is_any_window_maximized, is_fullscreen_game_active,
@@ -107,6 +108,7 @@ const HOTKEY_SNAP_CENTER: i32 = 10;
 const TIMER_NORMAL: usize = 1;
 const TIMER_GAME: usize = 2;
 const TIMER_AUTO_GAME: usize = 3;
+const TIMER_AUTO_HIDE: usize = 4;
 
 const WM_APP_FOREGROUND: u32 = WM_APP + 11;
 
@@ -198,10 +200,12 @@ impl AppState {
     }
 
     fn update_appbar(&mut self) {
-        let should_reserve =
-            self.config.reserve_bar_space && (!self.game_mode || !self.config.game_mode_hide_bar);
+        let should_reserve = self.config.reserve_bar_space
+            && !self.config.auto_hide_bar
+            && (!self.game_mode || !self.config.game_mode_hide_bar);
         if !should_reserve {
             self.appbar.unregister();
+            self.bar.reposition_with_reserved(&self.config, None);
             return;
         }
         let monitors = enumerate_monitors();
@@ -213,13 +217,39 @@ impl AppState {
             None => (0, 0, 1920, 1080),
         };
         let height_px = self.bar.reserved_height_px(&self.config);
-        self.appbar.update(
+        let reserved = self.appbar.update(
             self.bar.hwnd(),
             true,
             self.config.position.is_top(),
             rect,
             height_px,
         );
+        self.bar.reposition_with_reserved(&self.config, reserved);
+    }
+
+    fn tick_auto_hide(&mut self) {
+        if !self.config.auto_hide_bar || self.game_mode {
+            return;
+        }
+        let monitors = enumerate_monitors();
+        let mon = monitors
+            .get(self.config.target_monitor)
+            .or_else(|| monitors.first());
+        let rect = match mon {
+            Some(m) => (m.left, m.top, m.right, m.bottom),
+            None => (0, 0, 1920, 1080),
+        };
+        let trigger_px = if self.bar.is_visible() {
+            self.bar.reserved_height_px(&self.config) + 12
+        } else {
+            8
+        };
+        let near = is_cursor_near_bar_edge(rect, self.config.position.is_top(), trigger_px);
+        if near && !self.bar.is_visible() {
+            self.bar.show();
+        } else if !near && self.bar.is_visible() {
+            self.bar.hide();
+        }
     }
 
     fn sync_config_everywhere(&mut self) {
@@ -584,6 +614,13 @@ impl AppState {
                 self.config.reserve_bar_space = !self.config.reserve_bar_space;
                 self.sync_config_everywhere();
             }
+            CMD_TOGGLE_AUTO_HIDE => {
+                self.config.auto_hide_bar = !self.config.auto_hide_bar;
+                if !self.config.auto_hide_bar && !self.game_mode {
+                    self.bar.show();
+                }
+                self.sync_config_everywhere();
+            }
             CMD_TOGGLE_SHOW_NETWORK => {
                 self.config.show_network = !self.config.show_network;
                 self.sync_config_everywhere();
@@ -824,6 +861,7 @@ unsafe extern "system" fn controller_wndproc(
                             TIMER_NORMAL => app.tick_normal(),
                             TIMER_GAME => app.tick_gaming(),
                             TIMER_AUTO_GAME => app.tick_auto_game_check(),
+                            TIMER_AUTO_HIDE => app.tick_auto_hide(),
                             _ => {}
                         }
                     }
@@ -1154,6 +1192,7 @@ fn main() {
 
         let _ = SetTimer(ctrl_hwnd, TIMER_NORMAL, 1000, None);
         let _ = SetTimer(ctrl_hwnd, TIMER_AUTO_GAME, 1500, None);
+        let _ = SetTimer(ctrl_hwnd, TIMER_AUTO_HIDE, 150, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1164,6 +1203,7 @@ fn main() {
         let _ = KillTimer(ctrl_hwnd, TIMER_NORMAL);
         let _ = KillTimer(ctrl_hwnd, TIMER_GAME);
         let _ = KillTimer(ctrl_hwnd, TIMER_AUTO_GAME);
+        let _ = KillTimer(ctrl_hwnd, TIMER_AUTO_HIDE);
         let _ = RemoveClipboardFormatListener(ctrl_hwnd);
         if !hook.is_invalid() {
             let _ = UnhookWinEvent(hook);

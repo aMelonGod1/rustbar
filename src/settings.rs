@@ -30,7 +30,7 @@ use crate::bar::{
     CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_DISK,
     CMD_TOGGLE_SHOW_FOLDERS, CMD_TOGGLE_SHOW_GREETING, CMD_TOGGLE_SHOW_NETWORK,
     CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET, CMD_TOGGLE_WIDGET_NET,
-    CMD_TOGGLE_ICON_ONLY_APPS, CMD_TOGGLE_RESERVE_SPACE, WM_APP_CMD,
+    CMD_TOGGLE_ICON_ONLY_APPS, CMD_TOGGLE_RESERVE_SPACE, CMD_TOGGLE_AUTO_HIDE, WM_APP_CMD,
 };
 use crate::config::{AppConfig, BarPosition, HudCorner, ThemeKind};
 use crate::render::{
@@ -444,7 +444,7 @@ fn paint_settings(inner: &mut SettingsInner) {
     // --- HEADER ---
     surface.fill_rounded_rect(pad, 15.0 * s, 6.0 * s, 18.0 * s, 3.0 * s, theme.accent);
     surface.draw_text(
-        "rustbar v3.1 Settings",
+        "rustbar v3.2 Settings",
         pad + 14.0 * s,
         8.0 * s,
         260.0 * s,
@@ -922,7 +922,23 @@ fn paint_settings(inner: &mut SettingsInner) {
                 hovered_id,
                 pad,
                 y,
-                content_w,
+                half_w,
+                c_row,
+                s,
+                "Auto-Hide (Edge Hover)",
+                None,
+                inner.config.auto_hide_bar,
+                CMD_TOGGLE_AUTO_HIDE,
+                &theme,
+            );
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad + half_w + 8.0 * s,
+                y,
+                half_w,
                 c_row,
                 s,
                 "Run at Windows Startup",

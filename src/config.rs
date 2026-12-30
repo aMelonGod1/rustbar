@@ -216,11 +216,11 @@ const fn default_false() -> bool {
 }
 
 const fn default_bar_height() -> u32 {
-    40
+    44
 }
 
 const fn default_bar_margin() -> u32 {
-    10
+    8
 }
 
 const fn default_corner_radius() -> f32 {
@@ -312,8 +312,10 @@ pub struct AppConfig {
     // Taskbar & Modules
     #[serde(default = "default_false")]
     pub hide_windows_taskbar: bool,
-    #[serde(default = "default_false")]
+    #[serde(default = "default_true")]
     pub reserve_bar_space: bool,
+    #[serde(default = "default_false")]
+    pub auto_hide_bar: bool,
     #[serde(default = "default_true")]
     pub show_apps: bool,
     #[serde(default = "default_true")]
@@ -414,7 +416,8 @@ impl Default for AppConfig {
             border_exclusions: default_border_exclusions(),
 
             hide_windows_taskbar: false,
-            reserve_bar_space: false,
+            reserve_bar_space: true,
+            auto_hide_bar: false,
             show_apps: true,
             icon_only_apps: true,
             show_active_title: false,
@@ -569,7 +572,8 @@ mod tests {
         assert!(cfg.show_disk);
         assert!(cfg.show_greeting);
         assert!(cfg.icon_only_apps);
-        assert!(!cfg.reserve_bar_space);
+        assert!(cfg.reserve_bar_space);
+        assert!(!cfg.auto_hide_bar);
         assert_eq!(cfg.pinned_folders, vec!["Downloads", "Documents", "Desktop"]);
         assert!(cfg.folder_sort_by_date);
         assert!(cfg.auto_game_mode);
