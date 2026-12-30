@@ -1,11 +1,8 @@
 use std::cell::RefCell;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
@@ -20,19 +17,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::bar::{
-    CMD_SET_ACCENT, CMD_SET_HUD_CORNER, CMD_SET_POSITION, CMD_SET_THEME, CMD_STEP_HEIGHT,
-    CMD_STEP_MARGIN, CMD_STEP_OPACITY, CMD_STEP_RADIUS, CMD_TOGGLE_ACRYLIC, CMD_TOGGLE_BORDERS,
-    CMD_TOGGLE_CLOCK_24H, CMD_TOGGLE_CLOCK_SECONDS, CMD_TOGGLE_GAME_HIDE_BAR, CMD_TOGGLE_GAME_MODE,
+    CMD_CYCLE_MONITOR, CMD_EXPORT_PRESET, CMD_IMPORT_PRESET, CMD_OPEN_CLIPBOARD, CMD_RESET_DEFAULTS,
+    CMD_SET_ACCENT, CMD_SET_HUD_CORNER, CMD_SET_POSITION, CMD_SET_THEME, CMD_SNAP_ZONE,
+    CMD_START_COLOR_PICKER, CMD_STEP_HEIGHT, CMD_STEP_MARGIN, CMD_STEP_OPACITY, CMD_STEP_RADIUS,
+    CMD_STEP_SNAP_GAP, CMD_TOGGLE_ACRYLIC, CMD_TOGGLE_AUTO_GAME, CMD_TOGGLE_BORDERS,
+    CMD_TOGGLE_CLOCK_24H, CMD_TOGGLE_CLOCK_SECONDS, CMD_TOGGLE_DYNAMIC_BAR,
+    CMD_TOGGLE_ENABLE_CLIPBOARD, CMD_TOGGLE_ENABLE_PICKER, CMD_TOGGLE_ENABLE_SNAP,
+    CMD_TOGGLE_ENABLE_TOP, CMD_TOGGLE_FOLDER_SORT, CMD_TOGGLE_GAME_HIDE_BAR, CMD_TOGGLE_GAME_MODE,
     CMD_TOGGLE_GAME_POWER_BOOST, CMD_TOGGLE_HIDE_TASKBAR, CMD_TOGGLE_HUD_CPU,
     CMD_TOGGLE_HUD_ENABLED, CMD_TOGGLE_HUD_FPS, CMD_TOGGLE_HUD_GPU, CMD_TOGGLE_HUD_RAM,
     CMD_TOGGLE_RUN_AT_STARTUP, CMD_TOGGLE_SHOW_ACTIVE_TITLE, CMD_TOGGLE_SHOW_APPS,
-    CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_RAM,
-    CMD_TOGGLE_WIDGET, WM_APP_CMD,
+    CMD_TOGGLE_SHOW_BATTERY, CMD_TOGGLE_SHOW_CPU, CMD_TOGGLE_SHOW_DATE, CMD_TOGGLE_SHOW_FOLDERS,
+    CMD_TOGGLE_SHOW_NETWORK, CMD_TOGGLE_SHOW_RAM, CMD_TOGGLE_SHOW_VOLUME, CMD_TOGGLE_WIDGET,
+    CMD_TOGGLE_WIDGET_NET, WM_APP_CMD,
 };
 use crate::config::{AppConfig, BarPosition, HudCorner, ThemeKind};
 use crate::render::{
     apply_window_style, get_window_dpi_scale, D2dFactories, D2dSurface, HitRect, TextAlign,
 };
+use crate::telemetry::enumerate_monitors;
 use crate::theme::{parse_hex_color, rgba, theme_for, theme_for_config, ACCENT_SWATCHES};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -41,8 +44,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 enum SettingsTab {
     Appearance,
     BarTaskbar,
-    Modules,
+    ModulesWidget,
+    PowerTools,
     GameMode,
+    PresetsHotkeys,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +99,7 @@ impl SettingsWindow {
             };
             RegisterClassExW(&wc);
 
-            let (x, y, w, h) = compute_settings_rect(1.0);
+            let (x, y, w, h) = compute_settings_rect(config, 1.0);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name,
@@ -111,7 +116,7 @@ impl SettingsWindow {
             )?;
 
             let s = get_window_dpi_scale(hwnd);
-            let (rx, ry, rw, rh) = compute_settings_rect(s);
+            let (rx, ry, rw, rh) = compute_settings_rect(config, s);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, rx, ry, rw, rh, Default::default());
 
             let colors = theme_for_config(config);
@@ -127,7 +132,7 @@ impl SettingsWindow {
                     config: config.clone(),
                     game_mode: false,
                     tab: SettingsTab::Appearance,
-                    hits: Vec::with_capacity(48),
+                    hits: Vec::with_capacity(64),
                     hovered_id: None,
                     tracking_mouse: false,
                     visible: false,
@@ -168,7 +173,7 @@ impl SettingsWindow {
         }
     }
 
-    pub fn toggle(&self) {
+    pub fn toggle(&self, config: &AppConfig) {
         let vis = SETTINGS_STATE.with(|cell| {
             cell.try_borrow()
                 .ok()
@@ -178,13 +183,13 @@ impl SettingsWindow {
         if vis {
             self.hide();
         } else {
-            self.show();
+            self.show(config);
         }
     }
 
-    pub fn show(&self) {
+    pub fn show(&self, config: &AppConfig) {
         let s = get_window_dpi_scale(self.hwnd);
-        let (x, y, w, h) = compute_settings_rect(s);
+        let (x, y, w, h) = compute_settings_rect(config, s);
         SETTINGS_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(inner) = guard.as_mut() {
@@ -224,35 +229,28 @@ impl SettingsWindow {
     }
 }
 
-fn compute_settings_rect(scale: f32) -> (i32, i32, i32, i32) {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let work = unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            }
-        }
+fn compute_settings_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
+    let monitors = enumerate_monitors();
+    let mon = monitors
+        .get(config.target_monitor)
+        .or_else(|| monitors.first())
+        .cloned();
+    let (wl, wt, wr, wb) = match mon {
+        Some(m) => (m.work_left, m.work_top, m.work_right, m.work_bottom),
+        None => (0, 0, 1920, 1040),
     };
 
-    let w = (580.0 * scale).round() as i32;
-    let h = (536.0 * scale).round() as i32;
-    let x = work.left + ((work.right - work.left) - w) / 2;
-    let y = work.top + ((work.bottom - work.top) - h) / 2;
+    let w = (640.0 * scale).round() as i32;
+    let h = (568.0 * scale).round() as i32;
+    let x = wl + ((wr - wl) - w) / 2;
+    let y = wt + ((wb - wt) - h) / 2;
     (x, y, w, h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_toggle_row(
     surface: &D2dSurface,
-    inner_hits: &mut Vec<(HitRect, HitAction)>,
+    hits: &mut Vec<(HitRect, HitAction)>,
     next_id: &mut u32,
     hovered_id: Option<u32>,
     x: f32,
@@ -266,18 +264,18 @@ fn draw_toggle_row(
     cmd: usize,
     theme: &crate::theme::ThemeColors,
 ) {
-    let row_r = (theme.corner_radius * 0.6 * s).clamp(6.0, 12.0);
+    let row_r = (theme.corner_radius * 0.55 * s).clamp(6.0, 12.0);
     surface.fill_rounded_rect(x, y, w, h, row_r, theme.surface);
     surface.stroke_rounded_rect(x, y, w, h, row_r, 1.0, theme.border);
 
-    let tw = 42.0 * s;
-    let th = 22.0 * s;
-    let tx = x + w - tw - 12.0 * s;
+    let tw = 40.0 * s;
+    let th = 21.0 * s;
+    let tx = x + w - tw - 10.0 * s;
     let ty = y + (h - th) * 0.5;
 
     let id = *next_id;
     *next_id += 1;
-    inner_hits.push((HitRect::new(id, x, y, w, h), HitAction::Command(cmd, 0)));
+    hits.push((HitRect::new(id, x, y, w, h), HitAction::Command(cmd, 0)));
     let hovered = hovered_id == Some(id);
 
     let text_w = (tx - (x + 12.0 * s) - 8.0 * s).max(20.0);
@@ -285,11 +283,11 @@ fn draw_toggle_row(
         surface.draw_text(
             label,
             x + 12.0 * s,
-            y + 3.0 * s,
+            y + 2.0 * s,
             text_w,
             h * 0.52,
             theme.font_family,
-            12.5 * s,
+            12.0 * s,
             true,
             theme.text,
             TextAlign::Left,
@@ -301,7 +299,7 @@ fn draw_toggle_row(
             text_w,
             h * 0.44,
             theme.font_family,
-            10.5 * s,
+            10.0 * s,
             false,
             theme.text_muted,
             TextAlign::Left,
@@ -314,7 +312,7 @@ fn draw_toggle_row(
             text_w,
             h,
             theme.font_family,
-            12.5 * s,
+            12.0 * s,
             false,
             theme.text,
             TextAlign::Left,
@@ -327,7 +325,7 @@ fn draw_toggle_row(
 #[allow(clippy::too_many_arguments)]
 fn draw_stepper_row(
     surface: &D2dSurface,
-    inner_hits: &mut Vec<(HitRect, HitAction)>,
+    hits: &mut Vec<(HitRect, HitAction)>,
     next_id: &mut u32,
     hovered_id: Option<u32>,
     x: f32,
@@ -342,14 +340,14 @@ fn draw_stepper_row(
     step_up: isize,
     theme: &crate::theme::ThemeColors,
 ) {
-    let row_r = (theme.corner_radius * 0.6 * s).clamp(6.0, 12.0);
+    let row_r = (theme.corner_radius * 0.55 * s).clamp(6.0, 12.0);
     surface.fill_rounded_rect(x, y, w, h, row_r, theme.surface);
     surface.stroke_rounded_rect(x, y, w, h, row_r, 1.0, theme.border);
 
-    let btn_w = 30.0 * s;
+    let btn_w = 28.0 * s;
     let btn_h = (h - 10.0 * s).max(20.0 * s);
     let btn_y = y + (h - btn_h) * 0.5;
-    let val_w = 56.0 * s;
+    let val_w = 54.0 * s;
 
     let plus_x = x + w - btn_w - 10.0 * s;
     let val_x = plus_x - val_w - 4.0 * s;
@@ -362,7 +360,7 @@ fn draw_stepper_row(
         (minus_x - x - 18.0 * s).max(20.0),
         h,
         theme.font_family,
-        12.5 * s,
+        12.0 * s,
         false,
         theme.text,
         TextAlign::Left,
@@ -370,7 +368,7 @@ fn draw_stepper_row(
 
     let minus_id = *next_id;
     *next_id += 1;
-    inner_hits.push((
+    hits.push((
         HitRect::new(minus_id, minus_x, btn_y, btn_w, btn_h),
         HitAction::Command(cmd, step_down),
     ));
@@ -393,7 +391,7 @@ fn draw_stepper_row(
         val_w,
         h,
         theme.font_family,
-        12.5 * s,
+        12.0 * s,
         true,
         theme.accent,
         TextAlign::Center,
@@ -401,7 +399,7 @@ fn draw_stepper_row(
 
     let plus_id = *next_id;
     *next_id += 1;
-    inner_hits.push((
+    hits.push((
         HitRect::new(plus_id, plus_x, btn_y, btn_w, btn_h),
         HitAction::Command(cmd, step_up),
     ));
@@ -433,6 +431,7 @@ fn paint_settings(inner: &mut SettingsInner) {
     inner.header_height = 46.0 * s;
     let hovered_id = inner.hovered_id;
     let mut next_id: u32 = 1;
+    let mut local_hits: Vec<(HitRect, HitAction)> = Vec::with_capacity(64);
 
     surface.begin_draw();
     surface.clear(theme.bg);
@@ -444,13 +443,13 @@ fn paint_settings(inner: &mut SettingsInner) {
     // --- HEADER ---
     surface.fill_rounded_rect(pad, 15.0 * s, 6.0 * s, 18.0 * s, 3.0 * s, theme.accent);
     surface.draw_text(
-        "rustbar Settings",
+        "rustbar v3.0 Settings",
         pad + 14.0 * s,
         8.0 * s,
-        240.0 * s,
+        260.0 * s,
         30.0 * s,
         theme.font_family,
-        16.0 * s,
+        15.5 * s,
         true,
         theme.text,
         TextAlign::Left,
@@ -468,7 +467,6 @@ fn paint_settings(inner: &mut SettingsInner) {
         TextAlign::Right,
     );
 
-    // Close button
     let close_sz = 28.0 * s;
     let close_x = w - pad - close_sz;
     let close_y = 9.0 * s;
@@ -495,24 +493,24 @@ fn paint_settings(inner: &mut SettingsInner) {
         if close_hover { theme.bg } else { theme.text },
         TextAlign::Center,
     );
-
-    let mut local_hits: Vec<(HitRect, HitAction)> = Vec::with_capacity(48);
     local_hits.push((
         HitRect::new(close_id, close_x, close_y, close_sz, close_sz),
         HitAction::Close,
     ));
 
-    // --- TABS ---
-    let tab_y = 50.0 * s;
-    let tab_h = 34.0 * s;
-    let tab_gap = 6.0 * s;
+    // --- 6 TABS ---
+    let tab_y = 48.0 * s;
+    let tab_h = 32.0 * s;
+    let tab_gap = 5.0 * s;
     let tabs = [
         (SettingsTab::Appearance, "Appearance"),
         (SettingsTab::BarTaskbar, "Bar & Taskbar"),
-        (SettingsTab::Modules, "Modules"),
+        (SettingsTab::ModulesWidget, "Modules"),
+        (SettingsTab::PowerTools, "Power Tools"),
         (SettingsTab::GameMode, "Game Mode"),
+        (SettingsTab::PresetsHotkeys, "Presets"),
     ];
-    let tab_w = (content_w - tab_gap * 3.0) / 4.0;
+    let tab_w = (content_w - tab_gap * 5.0) / 6.0;
     for (i, (tab_kind, label)) in tabs.iter().enumerate() {
         let tx = pad + (i as f32) * (tab_w + tab_gap);
         let tid = next_id;
@@ -530,54 +528,46 @@ fn paint_settings(inner: &mut SettingsInner) {
             inner.tab == *tab_kind,
             hovered_id == Some(tid),
             &theme,
-            12.0 * s,
+            11.0 * s,
         );
     }
 
     surface.draw_line(
         pad,
-        tab_y + tab_h + 10.0 * s,
+        tab_y + tab_h + 9.0 * s,
         w - pad,
-        tab_y + tab_h + 10.0 * s,
+        tab_y + tab_h + 9.0 * s,
         1.0,
         theme.border,
     );
 
-    let mut y = tab_y + tab_h + 20.0 * s;
-    let row_h = 40.0 * s;
-    let row_gap = 8.0 * s;
+    let mut y = tab_y + tab_h + 18.0 * s;
+    let row_h = 38.0 * s;
+    let row_gap = 7.0 * s;
 
     match inner.tab {
         SettingsTab::Appearance => {
-            // Theme Presets
-            surface.draw_text(
-                "Theme Preset",
-                pad,
-                y,
-                content_w,
-                18.0 * s,
-                theme.font_family,
-                11.5 * s,
-                true,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            y += 22.0 * s;
+            surface.draw_section_header("6 Signature Themes", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
 
+            // 3x2 grid for 6 themes
             let btn_gap = 8.0 * s;
-            let btn_w = (content_w - btn_gap * 3.0) / 4.0;
-            let btn_h = 34.0 * s;
+            let btn_w = (content_w - btn_gap * 2.0) / 3.0;
+            let btn_h = 32.0 * s;
             for (idx, kind) in ThemeKind::ALL.iter().enumerate() {
-                let bx = pad + (idx as f32) * (btn_w + btn_gap);
+                let col = idx % 3;
+                let row = idx / 3;
+                let bx = pad + (col as f32) * (btn_w + btn_gap);
+                let by = y + (row as f32) * (btn_h + 6.0 * s);
                 let id = next_id;
                 next_id += 1;
                 local_hits.push((
-                    HitRect::new(id, bx, y, btn_w, btn_h),
+                    HitRect::new(id, bx, by, btn_w, btn_h),
                     HitAction::Command(CMD_SET_THEME, idx as isize),
                 ));
                 surface.draw_pill_button(
                     bx,
-                    y,
+                    by,
                     btn_w,
                     btn_h,
                     kind.label(),
@@ -587,9 +577,8 @@ fn paint_settings(inner: &mut SettingsInner) {
                     11.5 * s,
                 );
             }
-            y += btn_h + 16.0 * s;
+            y += btn_h * 2.0 + 20.0 * s;
 
-            // Accent Swatches
             let active_swatch_name = match inner.config.custom_accent.as_deref() {
                 None | Some("") => "Theme Default",
                 Some(hex) => ACCENT_SWATCHES
@@ -598,26 +587,22 @@ fn paint_settings(inner: &mut SettingsInner) {
                     .map(|(n, _)| *n)
                     .unwrap_or(hex),
             };
-            surface.draw_text(
+            surface.draw_section_header(
                 &format!("Accent Color — {}", active_swatch_name),
                 pad,
                 y,
                 content_w,
-                18.0 * s,
-                theme.font_family,
+                20.0 * s,
+                &theme,
                 11.5 * s,
-                true,
-                theme.text_muted,
-                TextAlign::Left,
             );
-            y += 24.0 * s;
+            y += 26.0 * s;
 
             let sw_size = 30.0 * s;
             let sw_gap = ((content_w - sw_size * (ACCENT_SWATCHES.len() as f32))
                 / ((ACCENT_SWATCHES.len().saturating_sub(1)) as f32))
-                .clamp(8.0 * s, 24.0 * s);
+                .clamp(8.0 * s, 28.0 * s);
             let base_theme = theme_for(inner.config.theme);
-
             for (idx, (_name, hex)) in ACCENT_SWATCHES.iter().enumerate() {
                 let sx = pad + (idx as f32) * (sw_size + sw_gap);
                 let id = next_id;
@@ -653,9 +638,26 @@ fn paint_settings(inner: &mut SettingsInner) {
                     &theme,
                 );
             }
-            y += sw_size + 18.0 * s;
+            y += sw_size + 16.0 * s;
 
-            // Toggles & Steppers
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                44.0 * s,
+                s,
+                "Dynamic Bar Mode (TranslucentTB-Style)",
+                Some("Clear glass on empty desktop, high-contrast when a window is maximized"),
+                inner.config.dynamic_bar_mode,
+                CMD_TOGGLE_DYNAMIC_BAR,
+                &theme,
+            );
+            y += 44.0 * s + row_gap;
+
             draw_toggle_row(
                 surface,
                 &mut local_hits,
@@ -674,24 +676,7 @@ fn paint_settings(inner: &mut SettingsInner) {
             );
             y += row_h + row_gap;
 
-            draw_toggle_row(
-                surface,
-                &mut local_hits,
-                &mut next_id,
-                hovered_id,
-                pad,
-                y,
-                content_w,
-                row_h,
-                s,
-                "Win11 Active Window Borders",
-                None,
-                inner.config.borders_enabled,
-                CMD_TOGGLE_BORDERS,
-                &theme,
-            );
-            y += row_h + row_gap;
-
+            let half_w = (content_w - 8.0 * s) * 0.5;
             draw_stepper_row(
                 surface,
                 &mut local_hits,
@@ -699,7 +684,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                 hovered_id,
                 pad,
                 y,
-                content_w,
+                half_w,
                 row_h,
                 s,
                 "Corner Radius",
@@ -709,19 +694,17 @@ fn paint_settings(inner: &mut SettingsInner) {
                 2,
                 &theme,
             );
-            y += row_h + row_gap;
-
             draw_stepper_row(
                 surface,
                 &mut local_hits,
                 &mut next_id,
                 hovered_id,
-                pad,
+                pad + half_w + 8.0 * s,
                 y,
-                content_w,
+                half_w,
                 row_h,
                 s,
-                "Background Opacity",
+                "Opacity",
                 &format!("{:.0}%", inner.config.bg_opacity * 100.0),
                 CMD_STEP_OPACITY,
                 -5,
@@ -731,23 +714,12 @@ fn paint_settings(inner: &mut SettingsInner) {
         }
 
         SettingsTab::BarTaskbar => {
-            surface.draw_text(
-                "Bar Position",
-                pad,
-                y,
-                content_w,
-                18.0 * s,
-                theme.font_family,
-                11.5 * s,
-                true,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            y += 22.0 * s;
+            surface.draw_section_header("Bar Position & Monitor", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
 
             let btn_gap = 8.0 * s;
             let btn_w = (content_w - btn_gap * 3.0) / 4.0;
-            let btn_h = 34.0 * s;
+            let btn_h = 32.0 * s;
             for (idx, pos) in BarPosition::ALL.iter().enumerate() {
                 let bx = pad + (idx as f32) * (btn_w + btn_gap);
                 let id = next_id;
@@ -768,8 +740,37 @@ fn paint_settings(inner: &mut SettingsInner) {
                     11.5 * s,
                 );
             }
-            y += btn_h + 14.0 * s;
+            y += btn_h + 10.0 * s;
 
+            // Monitor Picker row
+            let monitors = enumerate_monitors();
+            let mon_count = monitors.len().max(1);
+            let mon_idx = inner.config.target_monitor.min(mon_count - 1);
+            let mon_label = if mon_idx == 0 {
+                format!("Target Display: Primary ({} detected) — Click to switch", mon_count)
+            } else {
+                format!("Target Display: Monitor {} ({} detected) — Click to switch", mon_idx + 1, mon_count)
+            };
+            let mon_id = next_id;
+            next_id += 1;
+            local_hits.push((
+                HitRect::new(mon_id, pad, y, content_w, 34.0 * s),
+                HitAction::Command(CMD_CYCLE_MONITOR, 0),
+            ));
+            surface.draw_pill_button(
+                pad,
+                y,
+                content_w,
+                34.0 * s,
+                &mon_label,
+                false,
+                hovered_id == Some(mon_id),
+                &theme,
+                11.5 * s,
+            );
+            y += 34.0 * s + 10.0 * s;
+
+            let half_w = (content_w - 8.0 * s) * 0.5;
             draw_stepper_row(
                 surface,
                 &mut local_hits,
@@ -777,7 +778,7 @@ fn paint_settings(inner: &mut SettingsInner) {
                 hovered_id,
                 pad,
                 y,
-                content_w,
+                half_w,
                 row_h,
                 s,
                 "Bar Height",
@@ -787,6 +788,230 @@ fn paint_settings(inner: &mut SettingsInner) {
                 2,
                 &theme,
             );
+            draw_stepper_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad + half_w + 8.0 * s,
+                y,
+                half_w,
+                row_h,
+                s,
+                "Margin",
+                &format!("{} px", inner.config.bar_margin),
+                CMD_STEP_MARGIN,
+                -2,
+                2,
+                &theme,
+            );
+            y += row_h + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                44.0 * s,
+                s,
+                "Hide Windows Taskbar (All-in-One Replacement)",
+                Some("Automatically restored on exit so native taskbar is never stuck"),
+                inner.config.hide_windows_taskbar,
+                CMD_TOGGLE_HIDE_TASKBAR,
+                &theme,
+            );
+            y += 44.0 * s + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                half_w,
+                row_h,
+                s,
+                "Show Open Apps",
+                None,
+                inner.config.show_apps,
+                CMD_TOGGLE_SHOW_APPS,
+                &theme,
+            );
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad + half_w + 8.0 * s,
+                y,
+                half_w,
+                row_h,
+                s,
+                "Show Folder Stacks",
+                None,
+                inner.config.show_folders,
+                CMD_TOGGLE_SHOW_FOLDERS,
+                &theme,
+            );
+            y += row_h + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                half_w,
+                row_h,
+                s,
+                "Sort Folders by Date",
+                None,
+                inner.config.folder_sort_by_date,
+                CMD_TOGGLE_FOLDER_SORT,
+                &theme,
+            );
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad + half_w + 8.0 * s,
+                y,
+                half_w,
+                row_h,
+                s,
+                "Run at Startup",
+                None,
+                inner.config.run_at_startup,
+                CMD_TOGGLE_RUN_AT_STARTUP,
+                &theme,
+            );
+        }
+
+        SettingsTab::ModulesWidget => {
+            surface.draw_section_header("Bar Modules, Widget & Window Borders", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
+
+            let items: [(&str, bool, usize); 12] = [
+                ("24-Hour Clock", inner.config.clock_24h, CMD_TOGGLE_CLOCK_24H),
+                ("Clock Seconds", inner.config.show_clock_seconds, CMD_TOGGLE_CLOCK_SECONDS),
+                ("Show Date", inner.config.show_date, CMD_TOGGLE_SHOW_DATE),
+                ("CPU Usage", inner.config.show_cpu, CMD_TOGGLE_SHOW_CPU),
+                ("RAM Usage", inner.config.show_ram, CMD_TOGGLE_SHOW_RAM),
+                ("Battery Chip", inner.config.show_battery, CMD_TOGGLE_SHOW_BATTERY),
+                ("Network Speed (↓/↑)", inner.config.show_network, CMD_TOGGLE_SHOW_NETWORK),
+                ("Volume Control", inner.config.show_volume, CMD_TOGGLE_SHOW_VOLUME),
+                ("Active Window Title", inner.config.show_active_title, CMD_TOGGLE_SHOW_ACTIVE_TITLE),
+                ("Desktop Widget Card", inner.config.widget_visible, CMD_TOGGLE_WIDGET),
+                ("Widget Network Row", inner.config.widget_show_net, CMD_TOGGLE_WIDGET_NET),
+                ("Win11 Window Borders", inner.config.borders_enabled, CMD_TOGGLE_BORDERS),
+            ];
+            let half_w = (content_w - 8.0 * s) * 0.5;
+            let m_h = 38.0 * s;
+            let m_gap = 7.0 * s;
+            for (idx, (label, on, cmd)) in items.iter().enumerate() {
+                let col = idx % 2;
+                let row = idx / 2;
+                let rx = pad + (col as f32) * (half_w + 8.0 * s);
+                let ry = y + (row as f32) * (m_h + m_gap);
+                draw_toggle_row(
+                    surface,
+                    &mut local_hits,
+                    &mut next_id,
+                    hovered_id,
+                    rx,
+                    ry,
+                    half_w,
+                    m_h,
+                    s,
+                    label,
+                    None,
+                    *on,
+                    *cmd,
+                    &theme,
+                );
+            }
+        }
+
+        SettingsTab::PowerTools => {
+            surface.draw_section_header("Built-In Power Tools (Zero Extra Apps)", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                row_h,
+                s,
+                "Clipboard History  (Ctrl+Shift+V • 25 items, memory-only)",
+                None,
+                inner.config.enable_clipboard_history,
+                CMD_TOGGLE_ENABLE_CLIPBOARD,
+                &theme,
+            );
+            y += row_h + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                row_h,
+                s,
+                "Screen Color Picker  (Ctrl+Shift+C • Copies #RRGGBB)",
+                None,
+                inner.config.enable_color_picker,
+                CMD_TOGGLE_ENABLE_PICKER,
+                &theme,
+            );
+            y += row_h + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                row_h,
+                s,
+                "Always-on-Top Pinning  (Ctrl+Win+T • Accent Border)",
+                None,
+                inner.config.enable_always_on_top,
+                CMD_TOGGLE_ENABLE_TOP,
+                &theme,
+            );
+            y += row_h + row_gap;
+
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
+                pad,
+                y,
+                content_w,
+                row_h,
+                s,
+                "Window Snap Zones  (Alt+Win+Arrows / C)",
+                None,
+                inner.config.enable_window_snap,
+                CMD_TOGGLE_ENABLE_SNAP,
+                &theme,
+            );
             y += row_h + row_gap;
 
             draw_stepper_row(
@@ -799,106 +1024,50 @@ fn paint_settings(inner: &mut SettingsInner) {
                 content_w,
                 row_h,
                 s,
-                "Floating Margin",
-                &format!("{} px", inner.config.bar_margin),
-                CMD_STEP_MARGIN,
+                "Window Snap Gap",
+                &format!("{} px", inner.config.snap_gap),
+                CMD_STEP_SNAP_GAP,
                 -2,
                 2,
                 &theme,
             );
-            y += row_h + row_gap;
+            y += row_h + 16.0 * s;
 
-            let tall_row = 48.0 * s;
-            draw_toggle_row(
-                surface,
-                &mut local_hits,
-                &mut next_id,
-                hovered_id,
-                pad,
-                y,
-                content_w,
-                tall_row,
-                s,
-                "Hide Windows Taskbar (All-in-One)",
-                Some("Replaces native taskbar; automatically restored on exit"),
-                inner.config.hide_windows_taskbar,
-                CMD_TOGGLE_HIDE_TASKBAR,
-                &theme,
-            );
-            y += tall_row + row_gap;
+            surface.draw_section_header("Quick Launch Actions", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
 
-            draw_toggle_row(
-                surface,
-                &mut local_hits,
-                &mut next_id,
-                hovered_id,
-                pad,
-                y,
-                content_w,
-                row_h,
-                s,
-                "Show Open Apps on Bar",
-                None,
-                inner.config.show_apps,
-                CMD_TOGGLE_SHOW_APPS,
-                &theme,
-            );
-            y += row_h + row_gap;
-
-            draw_toggle_row(
-                surface,
-                &mut local_hits,
-                &mut next_id,
-                hovered_id,
-                pad,
-                y,
-                content_w,
-                row_h,
-                s,
-                "Run at Windows Startup",
-                None,
-                inner.config.run_at_startup,
-                CMD_TOGGLE_RUN_AT_STARTUP,
-                &theme,
-            );
-        }
-
-        SettingsTab::Modules => {
-            let items: [(&str, bool, usize); 8] = [
-                ("24-Hour Clock Format", inner.config.clock_24h, CMD_TOGGLE_CLOCK_24H),
-                ("Show Clock Seconds", inner.config.show_clock_seconds, CMD_TOGGLE_CLOCK_SECONDS),
-                ("Show Date on Bar", inner.config.show_date, CMD_TOGGLE_SHOW_DATE),
-                ("CPU Usage Indicator", inner.config.show_cpu, CMD_TOGGLE_SHOW_CPU),
-                ("RAM Usage Indicator", inner.config.show_ram, CMD_TOGGLE_SHOW_RAM),
-                ("Battery Indicator", inner.config.show_battery, CMD_TOGGLE_SHOW_BATTERY),
-                ("Active Window Title", inner.config.show_active_title, CMD_TOGGLE_SHOW_ACTIVE_TITLE),
-                ("Floating Desktop Widget", inner.config.widget_visible, CMD_TOGGLE_WIDGET),
+            let actions: [(&str, usize, isize); 5] = [
+                ("Pick Color Now", CMD_START_COLOR_PICKER, 0),
+                ("Clipboard", CMD_OPEN_CLIPBOARD, 0),
+                ("Snap Left", CMD_SNAP_ZONE, 0),
+                ("Snap Right", CMD_SNAP_ZONE, 1),
+                ("Snap Center", CMD_SNAP_ZONE, 8),
             ];
-            let m_row_h = 39.0 * s;
-            let m_gap = 7.0 * s;
-            for (label, on, cmd) in items {
-                draw_toggle_row(
-                    surface,
-                    &mut local_hits,
-                    &mut next_id,
-                    hovered_id,
-                    pad,
+            let agap = 6.0 * s;
+            let aw = (content_w - agap * 4.0) / 5.0;
+            for (i, (lbl, cmd, lp)) in actions.iter().enumerate() {
+                let ax = pad + (i as f32) * (aw + agap);
+                let id = next_id;
+                next_id += 1;
+                local_hits.push((
+                    HitRect::new(id, ax, y, aw, 34.0 * s),
+                    HitAction::Command(*cmd, *lp),
+                ));
+                surface.draw_pill_button(
+                    ax,
                     y,
-                    content_w,
-                    m_row_h,
-                    s,
-                    label,
-                    None,
-                    on,
-                    cmd,
+                    aw,
+                    34.0 * s,
+                    lbl,
+                    false,
+                    hovered_id == Some(id),
                     &theme,
+                    11.0 * s,
                 );
-                y += m_row_h + m_gap;
             }
         }
 
         SettingsTab::GameMode => {
-            let tall_row = 46.0 * s;
             draw_toggle_row(
                 surface,
                 &mut local_hits,
@@ -907,33 +1076,40 @@ fn paint_settings(inner: &mut SettingsInner) {
                 pad,
                 y,
                 content_w,
-                tall_row,
+                44.0 * s,
                 s,
                 "Game Mode Active  (Alt + Shift + G)",
-                Some("Pauses widget & borders, activates HUD + power boost"),
+                Some("Pauses widget & borders, enables click-through HUD + power boost"),
                 inner.game_mode,
                 CMD_TOGGLE_GAME_MODE,
                 &theme,
             );
-            y += tall_row + 14.0 * s;
+            y += 44.0 * s + row_gap;
 
-            surface.draw_text(
-                "Gaming HUD Corner",
+            draw_toggle_row(
+                surface,
+                &mut local_hits,
+                &mut next_id,
+                hovered_id,
                 pad,
                 y,
                 content_w,
-                18.0 * s,
-                theme.font_family,
-                11.5 * s,
-                true,
-                theme.text_muted,
-                TextAlign::Left,
+                row_h,
+                s,
+                "Auto-Detect Fullscreen Games (Seamless Pause/Restore)",
+                None,
+                inner.config.auto_game_mode,
+                CMD_TOGGLE_AUTO_GAME,
+                &theme,
             );
-            y += 22.0 * s;
+            y += row_h + 12.0 * s;
+
+            surface.draw_section_header("Gaming HUD Corner", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
 
             let btn_gap = 8.0 * s;
             let btn_w = (content_w - btn_gap * 3.0) / 4.0;
-            let btn_h = 34.0 * s;
+            let btn_h = 32.0 * s;
             for (idx, corner) in HudCorner::ALL.iter().enumerate() {
                 let bx = pad + (idx as f32) * (btn_w + btn_gap);
                 let id = next_id;
@@ -954,8 +1130,9 @@ fn paint_settings(inner: &mut SettingsInner) {
                     11.5 * s,
                 );
             }
-            y += btn_h + 14.0 * s;
+            y += btn_h + 12.0 * s;
 
+            let half_w = (content_w - 8.0 * s) * 0.5;
             draw_toggle_row(
                 surface,
                 &mut local_hits,
@@ -963,28 +1140,26 @@ fn paint_settings(inner: &mut SettingsInner) {
                 hovered_id,
                 pad,
                 y,
-                content_w,
+                half_w,
                 row_h,
                 s,
-                "Hide Main Bar in Game Mode",
+                "Hide Main Bar",
                 None,
                 inner.config.game_mode_hide_bar,
                 CMD_TOGGLE_GAME_HIDE_BAR,
                 &theme,
             );
-            y += row_h + row_gap;
-
             draw_toggle_row(
                 surface,
                 &mut local_hits,
                 &mut next_id,
                 hovered_id,
-                pad,
+                pad + half_w + 8.0 * s,
                 y,
-                content_w,
+                half_w,
                 row_h,
                 s,
-                "High-Performance Power Boost",
+                "Power Plan Boost",
                 None,
                 inner.config.game_mode_power_boost,
                 CMD_TOGGLE_GAME_POWER_BOOST,
@@ -1008,21 +1183,10 @@ fn paint_settings(inner: &mut SettingsInner) {
                 CMD_TOGGLE_HUD_ENABLED,
                 &theme,
             );
-            y += row_h + 14.0 * s;
+            y += row_h + 12.0 * s;
 
-            surface.draw_text(
-                "HUD Metrics",
-                pad,
-                y,
-                content_w,
-                18.0 * s,
-                theme.font_family,
-                11.5 * s,
-                true,
-                theme.text_muted,
-                TextAlign::Left,
-            );
-            y += 22.0 * s;
+            surface.draw_section_header("HUD Metrics", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
 
             let metrics = [
                 ("FPS", inner.config.hud_show_fps, CMD_TOGGLE_HUD_FPS),
@@ -1051,13 +1215,110 @@ fn paint_settings(inner: &mut SettingsInner) {
                 );
             }
         }
+
+        SettingsTab::PresetsHotkeys => {
+            surface.draw_section_header("Shareable JSON Presets", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
+
+            let btn_gap = 8.0 * s;
+            let btn_w = (content_w - btn_gap * 2.0) / 3.0;
+            let btn_h = 36.0 * s;
+            let preset_btns = [
+                ("Export to Clipboard", CMD_EXPORT_PRESET),
+                ("Import from Clipboard", CMD_IMPORT_PRESET),
+                ("Reset All Defaults", CMD_RESET_DEFAULTS),
+            ];
+            for (idx, (lbl, cmd)) in preset_btns.iter().enumerate() {
+                let bx = pad + (idx as f32) * (btn_w + btn_gap);
+                let id = next_id;
+                next_id += 1;
+                local_hits.push((
+                    HitRect::new(id, bx, y, btn_w, btn_h),
+                    HitAction::Command(*cmd, 0),
+                ));
+                surface.draw_pill_button(
+                    bx,
+                    y,
+                    btn_w,
+                    btn_h,
+                    lbl,
+                    idx == 0,
+                    hovered_id == Some(id),
+                    &theme,
+                    11.5 * s,
+                );
+            }
+            y += btn_h + 18.0 * s;
+
+            surface.draw_section_header("Active Global Hotkeys", pad, y, content_w, 20.0 * s, &theme, 11.5 * s);
+            y += 26.0 * s;
+
+            let hotkeys = [
+                ("Omni-Launcher (Apps, Calc, Files)", inner.config.hotkey_launcher.as_str()),
+                ("Toggle Game Mode + FPS HUD", inner.config.hotkey_game_mode.as_str()),
+                ("Screen Color Picker", inner.config.hotkey_color_picker.as_str()),
+                ("Always-on-Top Active Window", inner.config.hotkey_always_on_top.as_str()),
+                ("Clipboard History", inner.config.hotkey_clipboard.as_str()),
+                ("Window Snap Zones", "Alt+Win+Arrows / C"),
+            ];
+            let hk_h = 28.0 * s;
+            for (desc, keys) in hotkeys {
+                surface.fill_rounded_rect(pad, y, content_w, hk_h, 6.0 * s, theme.surface);
+                surface.draw_text(
+                    desc,
+                    pad + 10.0 * s,
+                    y,
+                    content_w - 160.0 * s,
+                    hk_h,
+                    theme.font_family,
+                    11.5 * s,
+                    false,
+                    theme.text,
+                    TextAlign::Left,
+                );
+                surface.draw_text(
+                    keys,
+                    pad + content_w - 155.0 * s,
+                    y,
+                    145.0 * s,
+                    hk_h,
+                    "Consolas",
+                    11.5 * s,
+                    true,
+                    theme.accent,
+                    TextAlign::Right,
+                );
+                y += hk_h + 5.0 * s;
+            }
+
+            y += 8.0 * s;
+            let excl = if inner.config.border_exclusions.is_empty() {
+                "Border Exclusions: None".to_string()
+            } else {
+                format!(
+                    "Border & Auto-Game Exclusions: {}",
+                    inner.config.border_exclusions.join(", ")
+                )
+            };
+            surface.draw_text(
+                &excl,
+                pad,
+                y,
+                content_w,
+                22.0 * s,
+                theme.font_family,
+                11.0 * s,
+                false,
+                theme.text_muted,
+                TextAlign::Left,
+            );
+        }
     }
 
-    // Footer hint
     surface.draw_text(
-        "Alt+Space: Launcher   •   Alt+Shift+G: Game Mode   •   Esc: Close Settings",
+        "Alt+Space: Launcher  •  Ctrl+Shift+C: Color Picker  •  Ctrl+Shift+V: Clipboard  •  Esc: Close",
         pad,
-        h - 26.0 * s,
+        h - 24.0 * s,
         content_w,
         18.0 * s,
         theme.font_family,

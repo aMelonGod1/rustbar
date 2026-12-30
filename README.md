@@ -1,61 +1,89 @@
-# rustbar
+# rustbar v3.0
 
-A lightweight, pure-Rust Windows 11 desktop bar, all-in-one taskbar replacement, quick app launcher, window border styler, desktop widget, and Game Mode performance HUD — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** with **zero WebView2, zero Electron, and zero C/C++ build dependencies**.
+A lightweight, pure-Rust Windows 11 desktop suite — **all-in-one dynamic taskbar replacement, omni-launcher, power tools, folder stacks, desktop widget, colored window borders, and auto Game Mode HUD** — built directly on **Win32 + Direct2D1 + DirectWrite + DWM** in a single **~725 KB** stripped binary (**~47 MB** steady-state RAM, **zero WebView2, zero Electron, zero `explorer.exe` DLL injection, and zero kernel drivers**).
 
-## Features
+## Why rustbar v3.0?
 
-- **All-in-One Status Bar & Taskbar Replacement**
-  - **4 live-switchable layouts:** `Top Pill`, `Top Slim`, `Bottom Dock`, and `Bottom Slim` (edge-to-edge taskbar replacement).
-  - **Open App Switcher:** Lists running desktop windows right on the bar — click to focus or minimize, with active-window accent indicators.
-  - **Opt-In Windows Taskbar Hiding:** Optionally hide the native Windows taskbar from Settings; `rustbar` automatically restores it whenever you exit.
-  - **Live Telemetry Chips:** Clock (12h/24h, optional seconds & date), CPU %, RAM usage, Battery %, and active window title.
-- **Visual Settings UI (Live Preview + Auto-Save)**
-  - Native Direct2D1 Settings window with 4 tabs (**Appearance**, **Bar & Taskbar**, **Modules**, **Game Mode**).
-  - **4 built-in themes:** `Frosted Glass` (Windows 11 DWM Acrylic), `Minimalist Monochrome`, `Terminal Cyber`, and `Cozy Dark Pastel`.
-  - Custom accent color swatches, adjustable bar height, margin, corner radius, background opacity, per-module toggles, and Run-at-Startup toggle (`HKCU\...\Run`).
-  - Settings persist to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM).
-- **Quick App Launcher (`Alt + Space`)**
-  - Instant fuzzy search over Start Menu shortcuts (`.lnk` / `.exe`) with keyboard navigation (`Up`/`Down`/`Enter`/`Esc`).
-  - Built-in `>` commands: `>theme`, `>pos`, `>settings`, `>widget`, `>borders`, `>game`, `>quit`.
-- **Custom Colored Window Borders**
-  - Event-driven (`SetWinEventHook`) Windows 11 `DWMWA_BORDER_COLOR` styling synced to your active theme/accent — zero extra overlay windows, automatically restored to default on exit.
-- **Minimal Desktop Widget**
-  - Draggable, toggleable floating clock + CPU/RAM card (automatically paused & hidden in Game Mode).
-- **Game Mode (`Alt + Shift + G`)**
-  - Displays a sleek, **click-through** Gaming HUD (`FPS`, `GPU % / °C`, `CPU %`, `RAM GB`) configurable to any screen corner.
-  - Uses dynamic `nvml.dll` FFI for NVIDIA GPUs with automatic Win32 PDH (`\GPU Engine(*)\Utilization Percentage`) fallback for AMD/Intel GPUs, plus user-space DWM composition FPS (`DwmGetCompositionTimingInfo`) — **no Admin privileges and no DLL injection**.
-  - Pauses non-essential desktop effects/widget/bar updates and optionally switches Windows to High Performance power mode (automatically restoring your original power scheme on toggle-off or exit).
+`rustbar` unifies the most loved Windows desktop utilities into one cohesive, ultra-fast native Rust binary:
 
-## Controls & Hotkeys
+| Inspired By | What `rustbar v3.0` Delivers (Pure Rust, User-Space) |
+| :--- | :--- |
+| **TranslucentTB** | **Dynamic Bar Mode** — crystal-clear glass on an empty desktop, smoothly shifting to high-contrast frosted/solid when any window is maximized. |
+| **Smooth / Windhawk** | **All-in-One Bar & Taskbar** with real cached Direct2D1 app icons, 4 positions (`Top Pill`, `Top Slim`, `Bottom Dock`, `Bottom Taskbar`), multi-monitor picker, and opt-in native taskbar hiding — **zero `explorer.exe` DLL injection**. |
+| **TrafficMonitor** | **Live Network Speed (`↓ / ↑`)** + **CPU / RAM / Battery** chips via pure user-space `GetIfTable2` — **zero `WinRing0` kernel drivers**. |
+| **Cairo / Droptop** | **Pinned Folder Stacks** (`Downloads`, `Documents`, `Desktop`) with a clickable **Newest-First (Date) / A–Z** sort toggle. |
+| **Flow Launcher / Raycast** | **Sub-50ms Omni-Launcher (`Alt + Space`)** with fuzzy + frecency ranking, inline calculator & unit converter (`= 24 * 15`, `100 km to mi`, `0xff`), fast file search (`f <query>`, Everything `es.exe` or bounded fallback), and **in-memory Clipboard History** (`Ctrl + Shift + V`, 25 items, zero disk storage). |
+| **Microsoft PowerToys** | **Color Picker Loupe (`Ctrl + Shift + C`)**, **Always-on-Top Pin (`Ctrl + Win + T`)** with accent border highlight, and **Window Snap Zones (`Alt + Win + Arrows / C`)** with configurable gaps. |
+| **Rainmeter** | **Auto-Detect Fullscreen Game Mode** + toggleable draggable **Desktop Widget** (clock, CPU/RAM bars, live net, focus note) that pauses automatically during games. |
+
+## Core Features
+
+- **6 Signature Themes + Deep Live Customization**
+  - `Frosted Glass` (Windows 11 DWM Acrylic), `Minimalist Monochrome`, `Terminal Cyber`, `Cozy Dark Pastel`, `Catppuccin Mocha`, and `Tokyo Night`.
+  - 9 accent color swatches, adjustable bar height, margin, corner radius, background opacity, and per-app border exclusions (`obs64.exe`, `vlc.exe`, `mpv.exe`).
+- **Interactive Volume & Network Controls**
+  - Click the Volume pill to mute/unmute, or **scroll the mouse wheel** over it to adjust master volume (±5%) via Core Audio (`IAudioEndpointVolume`).
+- **Auto Game Mode + Click-Through Gaming HUD**
+  - Toggle manually (`Alt + Shift + G`) or let `rustbar` automatically detect fullscreen games.
+  - Displays a click-through Gaming HUD (`FPS`, `GPU % / °C`, `CPU %`, `RAM GB`) in any screen corner using dynamic `nvml.dll` FFI (NVIDIA) + Win32 PDH fallback (AMD/Intel) + user-space DWM composition FPS (`DwmGetCompositionTimingInfo`).
+  - Pauses non-essential widgets/borders/bar updates and optionally boosts Windows to High Performance power mode (automatically restoring your original power scheme when the game exits).
+
+## 6-Tab Visual Settings UI
+
+Open Settings from the bar (**`⚙ Settings`**), System Tray (**Settings...**), or Launcher (**`>settings`**). Every change previews live and auto-saves to `%APPDATA%\rustbar\config.json` (UTF-8 without BOM):
+
+1. **Appearance:** 6 theme presets, 9 accent swatches, Dynamic Bar Mode, Acrylic toggle, Corner Radius & Opacity steppers.
+2. **Bar & Taskbar:** 4 positions, Monitor picker, Bar Height & Margin steppers, opt-in **Hide Windows Taskbar**, Show Open Apps, Folder Stacks + Date sort, and **Run at Windows Startup** (`HKCU\...\Run`).
+3. **Modules & Widget:** Individual toggles for 24h Clock, Seconds, Date, CPU, RAM, Battery, Network Speed, Volume, Active Title, Desktop Widget, Widget Net row, and Window Borders.
+4. **Power Tools:** Toggles for Clipboard History, Color Picker, Always-on-Top Pin, Window Snap Zones, Snap Gap (`0–32px`), and quick-action buttons.
+5. **Game Mode:** Live toggle, **Auto-Detect Fullscreen Games**, 4 HUD corners, Hide Main Bar, High-Perf Power Boost, and individual HUD metric toggles.
+6. **Presets & Hotkeys:** 1-click **Export Preset to Clipboard**, **Import Preset from Clipboard**, **Reset All Defaults**, and active hotkey/exclusion overview.
+
+### Sharing Presets
+
+1. Open **Settings → Presets** and click **Export Preset to Clipboard** (or type `>export` in the Launcher) to copy your validated JSON theme/layout preset.
+2. Share the JSON snippet with others — to apply any preset, copy it and click **Import Preset from Clipboard** (or type `>import` in the Launcher). Invalid fields are rejected safely and numeric ranges are clamped automatically.
+
+## Controls, Hotkeys & Launcher Commands
 
 | Action | Shortcut / Control |
 | :--- | :--- |
-| Toggle Quick App Launcher | `Alt + Space` (or click `Apps` / `Search` on bar) |
-| Toggle Game Mode + Gaming HUD | `Alt + Shift + G` (or click `Game` on bar) |
-| Open Visual Settings | Click `Settings` on bar, Tray → **Settings...**, or `>settings` in Launcher |
-| System Tray Menu | Right-click the `rustbar` tray icon (Settings, Theme, Position, Widget, Borders, Game Mode, Exit) |
+| **Quick Omni-Launcher** | `Alt + Space` (or click `⌘ Apps` on bar) |
+| **Clipboard History** | `Ctrl + Shift + V` (or `>clip` in Launcher) |
+| **Screen Color Picker** | `Ctrl + Shift + C` (or `>color` in Launcher) |
+| **Pin Window Always-on-Top** | `Ctrl + Win + T` (or `>top` in Launcher) |
+| **Snap Active Window** | `Alt + Win + Left / Right / Up / Down / C` |
+| **Toggle Game Mode + HUD** | `Alt + Shift + G` (or click `Game` on bar) |
+| **Adjust / Mute Volume** | Scroll wheel / click on Volume pill |
+| **Open Folder Stack** | Click `Files` on bar (toggle **Date / A–Z** inside flyout) |
+| **Inline Calculator & Units** | Type e.g. `24 * 15`, `= (10+5)^2`, `0xff`, `100 km to mi`, `72 f to c` in Launcher |
+| **Fast File Search** | Type `f <filename>` in Launcher |
+| **Launcher Commands** | `>settings`, `>theme`, `>pos`, `>clip`, `>color`, `>top`, `>snap left/right/center/max`, `>widget`, `>borders`, `>game`, `>export`, `>import`, `>quit` |
 
-## Building from Source
+## Building & Testing from Source
 
-Designed to compile cleanly on **`stable-x86_64-pc-windows-gnu`** (MinGW-w64) as well as MSVC — only 3 pure-Rust crates (`windows`, `serde`, `serde_json`).
+Compiles cleanly on **`stable-x86_64-pc-windows-gnu`** (MinGW-w64) and MSVC with only **3 pure-Rust crates** (`windows`, `serde`, `serde_json` — zero C/C++ build scripts):
 
 ```powershell
 # Clone the repository
 git clone https://github.com/aMelonGod1/rustbar.git
 cd rustbar
 
-# Build optimized stripped release binary
+# Run all 26 unit tests
+cargo test
+
+# Build optimized stripped release binary (~725 KB)
 cargo build --release
 
-# Run
+# Launch
 .\target\release\rustbar.exe
 ```
 
 ## Safety & Reversibility
 
-- Runs 100% in **user space** via standard Win32 / DWM / PDH APIs.
-- Does **not** require Administrator privileges, does **not** patch system files, and does **not** inject DLLs into `explorer.exe` or games.
-- Exiting cleanly (via Tray → **Exit** or `>quit` in Launcher) restores default window borders, restores the Windows taskbar if hidden, and restores your original Windows power plan.
+- Runs 100% in **user space** via standard Win32 / Direct2D1 / DWM / Core Audio / IP Helper / PDH APIs.
+- **Zero Administrator privileges required**, **zero system file patching**, **zero `explorer.exe` DLL injection**, and **zero anti-cheat hooks**.
+- Exiting cleanly (Tray → **Exit** or `>quit`) automatically restores default window borders, unpins Always-on-Top windows, restores the native Windows taskbar if hidden, and restores your original Windows power plan.
 
 ## License
 

@@ -1,11 +1,8 @@
 use std::cell::RefCell;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
@@ -13,9 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, PostMessageW,
     RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HMENU,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::config::{AppConfig, BarPosition};
@@ -23,13 +20,13 @@ use crate::render::{
     apply_window_style, get_window_dpi_scale, D2dFactories, D2dSurface, HitRect, TextAlign,
 };
 use crate::taskbar::OpenApp;
-use crate::telemetry::SystemStats;
-use crate::theme::theme_for_config;
+use crate::telemetry::{enumerate_monitors, format_net_rate, SystemStats};
+use crate::theme::theme_for_config_dynamic;
 
 pub const WM_APP_CMD: u32 = WM_APP + 10;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-// Core commands shared across bar, settings, launcher, tray, and main
+// Core commands shared across all modules
 pub const CMD_TOGGLE_LAUNCHER: usize = 1;
 pub const CMD_CYCLE_THEME: usize = 2;
 pub const CMD_CYCLE_POSITION: usize = 3;
@@ -39,6 +36,15 @@ pub const CMD_TOGGLE_BORDERS: usize = 6;
 pub const CMD_QUIT: usize = 7;
 pub const CMD_OPEN_SETTINGS: usize = 8;
 pub const CMD_ACTIVATE_APP: usize = 9;
+pub const CMD_TOGGLE_FOLDERS: usize = 10;
+pub const CMD_TOGGLE_MUTE: usize = 11;
+pub const CMD_ADJUST_VOLUME: usize = 12;
+pub const CMD_START_COLOR_PICKER: usize = 13;
+pub const CMD_COLOR_PICKED: usize = 14;
+pub const CMD_TOGGLE_ALWAYS_ON_TOP: usize = 15;
+pub const CMD_OPEN_CLIPBOARD: usize = 16;
+pub const CMD_SNAP_ZONE: usize = 17;
+pub const CMD_TOAST_MESSAGE: usize = 18;
 
 // Settings commands
 pub const CMD_SET_THEME: usize = 20;
@@ -68,9 +74,29 @@ pub const CMD_TOGGLE_HUD_GPU: usize = 43;
 pub const CMD_TOGGLE_HUD_CPU: usize = 44;
 pub const CMD_TOGGLE_HUD_RAM: usize = 45;
 
+// v3.0 settings commands
+pub const CMD_TOGGLE_DYNAMIC_BAR: usize = 46;
+pub const CMD_CYCLE_MONITOR: usize = 47;
+pub const CMD_TOGGLE_SHOW_NETWORK: usize = 48;
+pub const CMD_TOGGLE_SHOW_VOLUME: usize = 49;
+pub const CMD_TOGGLE_SHOW_FOLDERS: usize = 50;
+pub const CMD_TOGGLE_FOLDER_SORT: usize = 51;
+pub const CMD_TOGGLE_WIDGET_NET: usize = 52;
+pub const CMD_TOGGLE_AUTO_GAME: usize = 53;
+pub const CMD_STEP_SNAP_GAP: usize = 54;
+pub const CMD_TOGGLE_ENABLE_CLIPBOARD: usize = 55;
+pub const CMD_TOGGLE_ENABLE_PICKER: usize = 56;
+pub const CMD_TOGGLE_ENABLE_TOP: usize = 57;
+pub const CMD_TOGGLE_ENABLE_SNAP: usize = 58;
+pub const CMD_EXPORT_PRESET: usize = 59;
+pub const CMD_IMPORT_PRESET: usize = 60;
+pub const CMD_RESET_DEFAULTS: usize = 61;
+
 const BTN_SEARCH: u32 = 1;
-const BTN_GAME: u32 = 2;
-const BTN_SETTINGS: u32 = 3;
+const BTN_FOLDERS: u32 = 2;
+const BTN_VOLUME: u32 = 3;
+const BTN_GAME: u32 = 4;
+const BTN_SETTINGS: u32 = 5;
 const BTN_APP_BASE: u32 = 100;
 
 struct BarInner {
@@ -79,6 +105,7 @@ struct BarInner {
     config: AppConfig,
     stats: SystemStats,
     apps: Vec<OpenApp>,
+    any_maximized: bool,
     game_mode: bool,
     hit_rects: Vec<HitRect>,
     app_hwnds: Vec<HWND>,
@@ -136,7 +163,7 @@ impl StatusBar {
             let (rx, ry, rw, rh) = compute_bar_rect(config, dpi_scale);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, rx, ry, rw, rh, SWP_NOACTIVATE);
 
-            let theme = theme_for_config(config);
+            let theme = theme_for_config_dynamic(config, false);
             let rounded = is_floating_position(config.position);
             apply_window_style(hwnd, rounded, theme.use_acrylic);
 
@@ -150,8 +177,9 @@ impl StatusBar {
                     config: config.clone(),
                     stats: SystemStats::default(),
                     apps: Vec::new(),
+                    any_maximized: false,
                     game_mode: false,
-                    hit_rects: Vec::with_capacity(20),
+                    hit_rects: Vec::with_capacity(24),
                     app_hwnds: Vec::with_capacity(12),
                     hovered_id: None,
                     tracking_mouse: false,
@@ -171,6 +199,7 @@ impl StatusBar {
         config: &AppConfig,
         stats: &SystemStats,
         apps: &[OpenApp],
+        any_maximized: bool,
         game_mode: bool,
     ) {
         let mut need_reposition = false;
@@ -182,6 +211,7 @@ impl StatusBar {
                         || inner.config.bar_height != config.bar_height
                         || inner.config.bar_margin != config.bar_margin
                         || inner.config.hide_windows_taskbar != config.hide_windows_taskbar
+                        || inner.config.target_monitor != config.target_monitor
                     {
                         need_reposition = true;
                         need_style = true;
@@ -189,12 +219,15 @@ impl StatusBar {
                     if inner.config.theme != config.theme
                         || inner.config.use_acrylic != config.use_acrylic
                         || inner.config.custom_accent != config.custom_accent
+                        || inner.config.dynamic_bar_mode != config.dynamic_bar_mode
+                        || inner.any_maximized != any_maximized
                     {
                         need_style = true;
                     }
                     inner.config = config.clone();
                     inner.stats = stats.clone();
                     inner.apps = apps.to_vec();
+                    inner.any_maximized = any_maximized;
                     inner.game_mode = game_mode;
                 }
             }
@@ -204,7 +237,7 @@ impl StatusBar {
             self.reposition(config);
         }
         if need_style {
-            let theme = theme_for_config(config);
+            let theme = theme_for_config_dynamic(config, any_maximized);
             let rounded = is_floating_position(config.position);
             apply_window_style(self.hwnd, rounded, theme.use_acrylic);
         }
@@ -251,6 +284,15 @@ impl StatusBar {
     }
 
     pub fn destroy(&self) {
+        BAR_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(inner) = guard.as_mut() {
+                    if let Some(ref mut surf) = inner.surface {
+                        surf.clear_icon_cache();
+                    }
+                }
+            }
+        });
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -266,53 +308,44 @@ const fn is_floating_position(pos: BarPosition) -> bool {
 }
 
 fn compute_bar_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let (mon, work) = unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            (mi.rcMonitor, mi.rcWork)
-        } else {
-            let r = RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            };
-            (r, r)
-        }
+    let monitors = enumerate_monitors();
+    let mon = monitors
+        .get(config.target_monitor)
+        .or_else(|| monitors.first())
+        .cloned();
+    let (left, top, right, bottom, work_bottom) = match mon {
+        Some(m) => (m.left, m.top, m.right, m.bottom, m.work_bottom),
+        None => (0, 0, 1920, 1080, 1040),
     };
 
-    let mon_w = mon.right - mon.left;
+    let mon_w = right - left;
     let h = ((config.bar_height.clamp(32, 56) as f32) * scale).round() as i32;
     let margin = ((config.bar_margin.clamp(0, 24) as f32) * scale).round() as i32;
     let bottom_anchor = if config.hide_windows_taskbar {
-        mon.bottom
+        bottom
     } else {
-        work.bottom
+        work_bottom
     };
 
     match config.position {
         BarPosition::TopPill => {
             let margin_x = (margin.max(8) * 2).min(mon_w / 6);
             let w = (mon_w - margin_x * 2).max(640);
-            let x = mon.left + (mon_w - w) / 2;
-            let y = mon.top + margin;
+            let x = left + (mon_w - w) / 2;
+            let y = top + margin;
             (x, y, w, h)
         }
-        BarPosition::TopSlim => (mon.left, mon.top, mon_w, h),
+        BarPosition::TopSlim => (left, top, mon_w, h),
         BarPosition::BottomDock => {
             let margin_x = (margin.max(10) * 2).min(mon_w / 6);
             let w = (mon_w - margin_x * 2).max(640);
-            let x = mon.left + (mon_w - w) / 2;
+            let x = left + (mon_w - w) / 2;
             let y = bottom_anchor - h - margin;
             (x, y, w, h)
         }
         BarPosition::BottomSlim => {
             let y = bottom_anchor - h;
-            (mon.left, y, mon_w, h)
+            (left, y, mon_w, h)
         }
     }
 }
@@ -377,7 +410,7 @@ fn paint_bar(inner: &mut BarInner) {
     let w = surface.width();
     let h = surface.height();
     let s = surface.dpi_scale();
-    let theme = theme_for_config(&inner.config);
+    let theme = theme_for_config_dynamic(&inner.config, inner.any_maximized);
     let floating = is_floating_position(inner.config.position);
     let radius = if floating {
         (theme.corner_radius * s).min(h * 0.5)
@@ -407,7 +440,7 @@ fn paint_bar(inner: &mut BarInner) {
     let small_font = (font_size - 0.8 * s).max(10.5 * s);
 
     // =========================================================================
-    // 1. RIGHT CLUSTER: [Telemetry chips] | [Game] [⚙ Settings]
+    // 1. RIGHT CLUSTER: [Net] [CPU] [RAM] [BAT] | [Vol] [Game] [⚙]
     // =========================================================================
     let mut right_x = w - pad_x;
 
@@ -435,7 +468,7 @@ fn paint_bar(inner: &mut BarInner) {
     // Game Mode pill
     let game_lbl = if inner.game_mode { "GAME ON" } else { "Game" };
     let (gw, _) = surface.measure_text(game_lbl, theme.font_family, small_font, inner.game_mode);
-    let game_w = (gw + 18.0 * s).max(56.0 * s);
+    let game_w = (gw + 16.0 * s).max(52.0 * s);
     right_x -= game_w;
     surface.draw_pill_button(
         right_x,
@@ -453,10 +486,36 @@ fn paint_bar(inner: &mut BarInner) {
         .push(HitRect::new(BTN_GAME, right_x, pill_y, game_w, pill_h));
     right_x -= gap;
 
-    // Telemetry chips (Battery, RAM, CPU)
-    let mut any_telemetry = false;
-    let divider_x = right_x - 2.0 * s;
+    // Interactive Volume pill (click to mute, wheel to adjust ±5%)
+    if inner.config.show_volume {
+        let vol_lbl = if inner.stats.volume_muted {
+            "Muted".to_string()
+        } else if let Some(v) = inner.stats.volume_percent {
+            format!("Vol {}%", v)
+        } else {
+            "Vol --".to_string()
+        };
+        let (vw, _) = surface.measure_text(&vol_lbl, theme.font_family, small_font, inner.stats.volume_muted);
+        let vol_w = (vw + 16.0 * s).max(56.0 * s);
+        right_x -= vol_w;
+        surface.draw_pill_button(
+            right_x,
+            pill_y,
+            vol_w,
+            pill_h,
+            &vol_lbl,
+            inner.stats.volume_muted,
+            inner.hovered_id == Some(BTN_VOLUME),
+            &theme,
+            small_font,
+        );
+        inner
+            .hit_rects
+            .push(HitRect::new(BTN_VOLUME, right_x, pill_y, vol_w, pill_h));
+        right_x -= gap;
+    }
 
+    // Telemetry chips (Battery, RAM, CPU, Network)
     let mut telemetry_items: Vec<(String, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, bool)> =
         Vec::new();
 
@@ -501,16 +560,27 @@ fn paint_bar(inner: &mut BarInner) {
         telemetry_items.push((format!("CPU {}%", cpu), col, false));
     }
 
+    if inner.config.show_network {
+        let net_lbl = format!(
+            "↓{} ↑{}",
+            format_net_rate(inner.stats.net_down_bps),
+            format_net_rate(inner.stats.net_up_bps)
+        );
+        telemetry_items.push((net_lbl, theme.text_muted, false));
+    }
+
+    let mut any_telemetry = false;
     if !telemetry_items.is_empty() {
+        let div_x = right_x - 2.0 * s;
         surface.draw_line(
-            divider_x,
+            div_x,
             pill_y + 4.0 * s,
-            divider_x,
+            div_x,
             pill_y + pill_h - 4.0 * s,
             1.0,
             theme.border,
         );
-        right_x = divider_x - 8.0 * s;
+        right_x = div_x - 8.0 * s;
         any_telemetry = true;
 
         for (lbl, col, bold) in telemetry_items {
@@ -534,14 +604,14 @@ fn paint_bar(inner: &mut BarInner) {
     }
 
     // =========================================================================
-    // 2. CLOCK (Centered if room, otherwise docked neatly right)
+    // 2. CLOCK (Centered if clean room exists, otherwise docked neatly right)
     // =========================================================================
     let clock_str = format_clock(&inner.config);
     let (clock_tw, _) = surface.measure_text(&clock_str, theme.font_family, font_size, true);
-    let clock_w = clock_tw + 20.0 * s;
+    let clock_w = clock_tw + 18.0 * s;
     let center_x = (w - clock_w) * 0.5;
     let can_center_clock = !inner.config.show_apps
-        || (center_x + clock_w + 12.0 * s <= right_x && center_x >= 320.0 * s);
+        || (center_x + clock_w + 12.0 * s <= right_x && center_x >= 340.0 * s);
 
     let left_limit_x = if can_center_clock {
         surface.draw_text(
@@ -587,13 +657,13 @@ fn paint_bar(inner: &mut BarInner) {
     };
 
     // =========================================================================
-    // 3. LEFT CLUSTER: [⌘ Apps] + [Open Apps Strip] / [Active Title]
+    // 3. LEFT CLUSTER: [⌘ Apps] [Files] | [Open Apps with Real Icons]
     // =========================================================================
     let mut left_x = pad_x;
 
     let search_lbl = "⌘ Apps";
     let (srw, _) = surface.measure_text(search_lbl, theme.font_family, small_font, true);
-    let search_w = (srw + 18.0 * s).max(66.0 * s);
+    let search_w = (srw + 16.0 * s).max(62.0 * s);
     surface.draw_pill_button(
         left_x,
         pill_y,
@@ -608,30 +678,55 @@ fn paint_bar(inner: &mut BarInner) {
     inner
         .hit_rects
         .push(HitRect::new(BTN_SEARCH, left_x, pill_y, search_w, pill_h));
-    left_x += search_w + gap + 2.0 * s;
+    left_x += search_w + gap;
 
-    // Open Apps Strip
-    if inner.config.show_apps && !inner.apps.is_empty() && left_x + 70.0 * s < left_limit_x {
+    if inner.config.show_folders {
+        let folder_lbl = "Files";
+        let (fw, _) = surface.measure_text(folder_lbl, theme.font_family, small_font, false);
+        let folder_w = (fw + 16.0 * s).max(48.0 * s);
+        if left_x + folder_w < left_limit_x {
+            surface.draw_pill_button(
+                left_x,
+                pill_y,
+                folder_w,
+                pill_h,
+                folder_lbl,
+                false,
+                inner.hovered_id == Some(BTN_FOLDERS),
+                &theme,
+                small_font,
+            );
+            inner
+                .hit_rects
+                .push(HitRect::new(BTN_FOLDERS, left_x, pill_y, folder_w, pill_h));
+            left_x += folder_w + gap;
+        }
+    }
+
+    // Open Apps Strip with Real Window Icons
+    if inner.config.show_apps && !inner.apps.is_empty() && left_x + 76.0 * s < left_limit_x {
         surface.draw_line(
-            left_x - 4.0 * s,
+            left_x - 2.0 * s,
             pill_y + 4.0 * s,
-            left_x - 4.0 * s,
+            left_x - 2.0 * s,
             pill_y + pill_h - 4.0 * s,
             1.0,
             theme.border,
         );
-        left_x += 4.0 * s;
+        left_x += 6.0 * s;
 
         let avail = (left_limit_x - left_x).max(0.0);
         let count = inner.apps.len();
-        let max_pill_w = 152.0 * s;
-        let min_pill_w = 68.0 * s;
+        let max_pill_w = 156.0 * s;
+        let min_pill_w = 72.0 * s;
+        let icon_sz = (pill_h - 10.0 * s).clamp(14.0 * s, 18.0 * s);
         let total_gaps = gap * (count.saturating_sub(1) as f32);
         let per_app_cap = ((avail - total_gaps) / (count as f32)).min(max_pill_w);
 
         for (idx, app) in inner.apps.iter().enumerate() {
-            let (tw, _) = surface.measure_text(&app.title, theme.font_family, small_font, app.is_active);
-            let desired = (tw + 20.0 * s).clamp(min_pill_w, max_pill_w);
+            let (tw, _) =
+                surface.measure_text(&app.title, theme.font_family, small_font, app.is_active);
+            let desired = (tw + icon_sz + 24.0 * s).clamp(min_pill_w, max_pill_w);
             let pw = desired.min(per_app_cap.max(min_pill_w));
             if left_x + pw > left_limit_x {
                 break;
@@ -641,9 +736,7 @@ fn paint_bar(inner: &mut BarInner) {
             let hovered = inner.hovered_id == Some(hit_id);
 
             let pill_r = (theme.corner_radius * 0.55 * s).clamp(4.0, pill_h * 0.5);
-            let bg = if app.is_active {
-                theme.surface
-            } else if hovered {
+            let bg = if app.is_active || hovered {
                 theme.surface
             } else {
                 let mut subtle = theme.surface;
@@ -659,9 +752,7 @@ fn paint_bar(inner: &mut BarInner) {
                 b.a *= 0.45;
                 b
             };
-            let fg = if app.is_active {
-                theme.text
-            } else if app.is_minimized {
+            let fg = if app.is_minimized && !app.is_active {
                 theme.text_muted
             } else {
                 theme.text
@@ -669,11 +760,22 @@ fn paint_bar(inner: &mut BarInner) {
 
             surface.fill_rounded_rect(left_x, pill_y, pw, pill_h, pill_r, bg);
             surface.stroke_rounded_rect(left_x, pill_y, pw, pill_h, pill_r, 1.0, border);
+
+            let icon_x = left_x + 7.0 * s;
+            let icon_y = pill_y + (pill_h - icon_sz) * 0.5;
+            let drew_icon = surface.draw_window_icon(app.hwnd, icon_x, icon_y, icon_sz);
+
+            let text_x = if drew_icon {
+                icon_x + icon_sz + 6.0 * s
+            } else {
+                left_x + 8.0 * s
+            };
+            let text_w = (left_x + pw - text_x - 8.0 * s).max(1.0);
             surface.draw_text(
                 &app.title,
-                left_x + 8.0 * s,
+                text_x,
                 pill_y,
-                (pw - 16.0 * s).max(1.0),
+                text_w,
                 pill_h,
                 theme.font_family,
                 small_font,
@@ -682,9 +784,8 @@ fn paint_bar(inner: &mut BarInner) {
                 TextAlign::Left,
             );
 
-            // Crisp active window bottom accent indicator
             if app.is_active {
-                let ind_w = (pw * 0.45).clamp(16.0 * s, 44.0 * s);
+                let ind_w = (pw * 0.44).clamp(16.0 * s, 44.0 * s);
                 let ind_h = (2.5 * s).max(2.0);
                 let ind_x = left_x + (pw - ind_w) * 0.5;
                 let ind_y = pill_y + pill_h - ind_h - 1.0;
@@ -699,7 +800,6 @@ fn paint_bar(inner: &mut BarInner) {
         }
     }
 
-    // Optional Active Window Title (when enabled and room remains)
     if inner.config.show_active_title && left_x + 80.0 * s < left_limit_x {
         let title = if inner.stats.active_title.trim().is_empty() {
             "Desktop"
@@ -752,6 +852,24 @@ unsafe extern "system" fn bar_wndproc(
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let step: isize = if delta > 0 { 5 } else { -5 };
+            let mut ctrl_opt: Option<HWND> = None;
+            BAR_STATE.with(|cell| {
+                if let Ok(guard) = cell.try_borrow() {
+                    if let Some(inner) = guard.as_ref() {
+                        if inner.hovered_id == Some(BTN_VOLUME) {
+                            ctrl_opt = Some(inner.controller_hwnd);
+                        }
+                    }
+                }
+            });
+            if let Some(ctrl) = ctrl_opt {
+                let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_ADJUST_VOLUME), LPARAM(step));
+            }
+            LRESULT(0)
         }
         WM_SIZE => {
             let mut rc = RECT::default();
@@ -844,6 +962,8 @@ unsafe extern "system" fn bar_wndproc(
                             } else {
                                 let cmd = match hit.id {
                                     BTN_SEARCH => Some(CMD_TOGGLE_LAUNCHER),
+                                    BTN_FOLDERS => Some(CMD_TOGGLE_FOLDERS),
+                                    BTN_VOLUME => Some(CMD_TOGGLE_MUTE),
                                     BTN_GAME => Some(CMD_TOGGLE_GAME_MODE),
                                     BTN_SETTINGS => Some(CMD_OPEN_SETTINGS),
                                     _ => None,

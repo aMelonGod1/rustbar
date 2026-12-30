@@ -10,8 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::bar::{
-    CMD_CYCLE_POSITION, CMD_CYCLE_THEME, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_TOGGLE_BORDERS,
-    CMD_TOGGLE_GAME_MODE, CMD_TOGGLE_HIDE_TASKBAR, CMD_TOGGLE_LAUNCHER, CMD_TOGGLE_WIDGET,
+    CMD_CYCLE_POSITION, CMD_CYCLE_THEME, CMD_OPEN_CLIPBOARD, CMD_OPEN_SETTINGS, CMD_QUIT,
+    CMD_START_COLOR_PICKER, CMD_TOGGLE_BORDERS, CMD_TOGGLE_FOLDERS, CMD_TOGGLE_GAME_MODE,
+    CMD_TOGGLE_HIDE_TASKBAR, CMD_TOGGLE_LAUNCHER, CMD_TOGGLE_WIDGET,
 };
 use crate::config::AppConfig;
 
@@ -40,7 +41,7 @@ impl TrayIcon {
             }
         }
 
-        let tip = "rustbar — All-in-One Desktop Bar";
+        let tip = "rustbar v3.0 — All-in-One Desktop Suite";
         for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = ch;
         }
@@ -56,7 +57,10 @@ impl TrayIcon {
             };
 
             let settings_lbl = to_wide("Settings...");
-            let open_launcher = to_wide("Open Launcher  (Alt+Space)");
+            let open_launcher = to_wide("Omni-Launcher  (Alt+Space)");
+            let clip_lbl = to_wide("Clipboard History  (Ctrl+Shift+V)");
+            let picker_lbl = to_wide("Color Picker  (Ctrl+Shift+C)");
+            let folders_lbl = to_wide("Folder Stacks");
             let theme_lbl = to_wide(&format!("Theme: {}", config.theme.label()));
             let pos_lbl = to_wide(&format!("Position: {}", config.position.label()));
             let hide_tb_lbl = to_wide("Hide Windows Taskbar");
@@ -65,80 +69,27 @@ impl TrayIcon {
             let game_lbl = to_wide("Game Mode  (Alt+Shift+G)");
             let exit_lbl = to_wide("Exit rustbar");
 
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_OPEN_SETTINGS,
-                PCWSTR(settings_lbl.as_ptr()),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_LAUNCHER,
-                PCWSTR(open_launcher.as_ptr()),
-            );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, PCWSTR(settings_lbl.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_LAUNCHER, PCWSTR(open_launcher.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_CLIPBOARD, PCWSTR(clip_lbl.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_START_COLOR_PICKER, PCWSTR(picker_lbl.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_FOLDERS, PCWSTR(folders_lbl.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_CYCLE_THEME,
-                PCWSTR(theme_lbl.as_ptr()),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_CYCLE_POSITION,
-                PCWSTR(pos_lbl.as_ptr()),
-            );
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CYCLE_THEME, PCWSTR(theme_lbl.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_CYCLE_POSITION, PCWSTR(pos_lbl.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            let tb_flags = if config.hide_windows_taskbar {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                tb_flags,
-                CMD_TOGGLE_HIDE_TASKBAR,
-                PCWSTR(hide_tb_lbl.as_ptr()),
-            );
+            let tb_flags = if config.hide_windows_taskbar { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, tb_flags, CMD_TOGGLE_HIDE_TASKBAR, PCWSTR(hide_tb_lbl.as_ptr()));
 
-            let widget_flags = if config.widget_visible {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                widget_flags,
-                CMD_TOGGLE_WIDGET,
-                PCWSTR(widget_lbl.as_ptr()),
-            );
+            let widget_flags = if config.widget_visible { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, widget_flags, CMD_TOGGLE_WIDGET, PCWSTR(widget_lbl.as_ptr()));
 
-            let borders_flags = if config.borders_enabled {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                borders_flags,
-                CMD_TOGGLE_BORDERS,
-                PCWSTR(borders_lbl.as_ptr()),
-            );
+            let borders_flags = if config.borders_enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, borders_flags, CMD_TOGGLE_BORDERS, PCWSTR(borders_lbl.as_ptr()));
 
-            let game_flags = if game_mode {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                game_flags,
-                CMD_TOGGLE_GAME_MODE,
-                PCWSTR(game_lbl.as_ptr()),
-            );
+            let game_flags = if game_mode { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, game_flags, CMD_TOGGLE_GAME_MODE, PCWSTR(game_lbl.as_ptr()));
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(exit_lbl.as_ptr()));

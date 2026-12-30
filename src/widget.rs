@@ -1,11 +1,8 @@
 use std::cell::RefCell;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -19,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::AppConfig;
 use crate::render::{apply_window_style, get_window_dpi_scale, D2dFactories, D2dSurface, TextAlign};
-use crate::telemetry::SystemStats;
+use crate::telemetry::{enumerate_monitors, format_net_rate, SystemStats};
 use crate::theme::theme_for_config;
 
 struct WidgetInner {
@@ -58,7 +55,7 @@ impl DesktopWidget {
             };
             RegisterClassExW(&wc);
 
-            let (x, y, w, h) = compute_widget_rect(1.0);
+            let (x, y, w, h) = compute_widget_rect(config, 1.0);
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name,
@@ -75,7 +72,7 @@ impl DesktopWidget {
             )?;
 
             let s = get_window_dpi_scale(hwnd);
-            let (rx, ry, rw, rh) = compute_widget_rect(s);
+            let (rx, ry, rw, rh) = compute_widget_rect(config, s);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
@@ -112,6 +109,7 @@ impl DesktopWidget {
 
     pub fn update(&self, config: &AppConfig, stats: &SystemStats) {
         let mut need_style = false;
+        let mut need_reposition = false;
         let mut is_visible = false;
         WIDGET_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -121,6 +119,9 @@ impl DesktopWidget {
                     {
                         need_style = true;
                     }
+                    if inner.config.target_monitor != config.target_monitor {
+                        need_reposition = true;
+                    }
                     inner.config = config.clone();
                     inner.stats = stats.clone();
                     is_visible = inner.visible;
@@ -128,6 +129,9 @@ impl DesktopWidget {
             }
         });
 
+        if need_reposition {
+            self.reposition(config);
+        }
         if need_style {
             let colors = theme_for_config(config);
             apply_window_style(self.hwnd, true, colors.use_acrylic);
@@ -137,6 +141,15 @@ impl DesktopWidget {
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
+        }
+    }
+
+    pub fn reposition(&self, config: &AppConfig) {
+        let s = get_window_dpi_scale(self.hwnd);
+        let (x, y, w, h) = compute_widget_rect(config, s);
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
 
@@ -177,31 +190,23 @@ impl DesktopWidget {
     }
 }
 
-fn compute_widget_rect(scale: f32) -> (i32, i32, i32, i32) {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let work = unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            }
-        }
+fn compute_widget_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
+    let monitors = enumerate_monitors();
+    let mon = monitors
+        .get(config.target_monitor)
+        .or_else(|| monitors.first())
+        .cloned();
+    let (work_top, work_right) = match mon {
+        Some(m) => (m.work_top, m.work_right),
+        None => (0, 1920),
     };
 
-    let w = (264.0 * scale).round() as i32;
-    let h = (196.0 * scale).round() as i32;
+    let w = (272.0 * scale).round() as i32;
+    let h = (232.0 * scale).round() as i32;
     let margin_x = (24.0 * scale).round() as i32;
-    let margin_y = (68.0 * scale).round() as i32;
-    let x = work.right - w - margin_x;
-    let y = work.top + margin_y;
+    let margin_y = (72.0 * scale).round() as i32;
+    let x = work_right - w - margin_x;
+    let y = work_top + margin_y;
     (x, y, w, h)
 }
 
@@ -262,7 +267,7 @@ fn paint_widget(inner: &mut WidgetInner) {
     let pad = 16.0 * s;
     let content_w = (w - pad * 2.0).max(10.0);
 
-    // Top accent bar
+    // Top accent bar + theme label
     surface.fill_rounded_rect(pad, 12.0 * s, 36.0 * s, 4.0 * s, 2.0 * s, theme.accent);
     surface.draw_text(
         inner.config.theme.label(),
@@ -277,43 +282,40 @@ fn paint_widget(inner: &mut WidgetInner) {
         TextAlign::Right,
     );
 
-    // Large clock
+    // Large clock + Date
     let (clock, date) = format_widget_time(inner.config.clock_24h);
-    let clock_font = if inner.config.clock_24h { 38.0 * s } else { 32.0 * s };
+    let clock_font = if inner.config.clock_24h { 36.0 * s } else { 30.0 * s };
     surface.draw_text(
         &clock,
         pad,
-        24.0 * s,
+        22.0 * s,
         content_w,
-        52.0 * s,
+        46.0 * s,
         theme.font_family,
         clock_font,
         true,
         theme.text,
         TextAlign::Left,
     );
-
-    // Date line
     surface.draw_text(
         &date,
         pad,
-        74.0 * s,
+        66.0 * s,
         content_w,
-        22.0 * s,
+        20.0 * s,
         theme.font_family,
-        13.0 * s,
+        12.5 * s,
         false,
         theme.text_muted,
         TextAlign::Left,
     );
 
-    // Divider
-    let div_y = 104.0 * s;
+    let div_y = 92.0 * s;
     surface.draw_line(pad, div_y, w - pad, div_y, 1.0, theme.border);
 
     // CPU progress bar
     let cpu_pct = inner.stats.cpu_percent.clamp(0.0, 100.0);
-    let cpu_y = 114.0 * s;
+    let cpu_y = 100.0 * s;
     surface.draw_text(
         "CPU",
         pad,
@@ -321,7 +323,7 @@ fn paint_widget(inner: &mut WidgetInner) {
         60.0 * s,
         18.0 * s,
         theme.font_family,
-        11.5 * s,
+        11.0 * s,
         true,
         theme.text_muted,
         TextAlign::Left,
@@ -333,17 +335,11 @@ fn paint_widget(inner: &mut WidgetInner) {
         content_w,
         18.0 * s,
         theme.font_family,
-        11.5 * s,
+        11.0 * s,
         true,
         theme.text,
         TextAlign::Right,
     );
-
-    let bar_h = 7.0 * s;
-    let bar_r = bar_h * 0.5;
-    let cpu_bar_y = cpu_y + 20.0 * s;
-    surface.fill_rounded_rect(pad, cpu_bar_y, content_w, bar_h, bar_r, theme.surface);
-    let cpu_fill_w = (content_w * (cpu_pct / 100.0)).max(bar_h).min(content_w);
     let cpu_color = if cpu_pct >= 85.0 {
         theme.danger
     } else if cpu_pct >= 60.0 {
@@ -351,13 +347,11 @@ fn paint_widget(inner: &mut WidgetInner) {
     } else {
         theme.accent
     };
-    if cpu_pct > 0.5 {
-        surface.fill_rounded_rect(pad, cpu_bar_y, cpu_fill_w, bar_h, bar_r, cpu_color);
-    }
+    surface.draw_progress_bar(pad, cpu_y + 19.0 * s, content_w, 7.0 * s, cpu_pct / 100.0, cpu_color, &theme);
 
     // RAM progress bar
     let ram_pct = (inner.stats.ram_percent as f32).clamp(0.0, 100.0);
-    let ram_y = 152.0 * s;
+    let ram_y = 135.0 * s;
     surface.draw_text(
         "RAM",
         pad,
@@ -365,7 +359,7 @@ fn paint_widget(inner: &mut WidgetInner) {
         60.0 * s,
         18.0 * s,
         theme.font_family,
-        11.5 * s,
+        11.0 * s,
         true,
         theme.text_muted,
         TextAlign::Left,
@@ -385,15 +379,11 @@ fn paint_widget(inner: &mut WidgetInner) {
         content_w,
         18.0 * s,
         theme.font_family,
-        11.5 * s,
+        11.0 * s,
         false,
         theme.text,
         TextAlign::Right,
     );
-
-    let ram_bar_y = ram_y + 20.0 * s;
-    surface.fill_rounded_rect(pad, ram_bar_y, content_w, bar_h, bar_r, theme.surface);
-    let ram_fill_w = (content_w * (ram_pct / 100.0)).max(bar_h).min(content_w);
     let ram_color = if ram_pct >= 85.0 {
         theme.danger
     } else if ram_pct >= 70.0 {
@@ -401,8 +391,58 @@ fn paint_widget(inner: &mut WidgetInner) {
     } else {
         theme.accent_alt
     };
-    if ram_pct > 0.5 {
-        surface.fill_rounded_rect(pad, ram_bar_y, ram_fill_w, bar_h, bar_r, ram_color);
+    surface.draw_progress_bar(pad, ram_y + 19.0 * s, content_w, 7.0 * s, ram_pct / 100.0, ram_color, &theme);
+
+    // Optional Live Network row
+    let mut foot_y = 172.0 * s;
+    if inner.config.widget_show_net {
+        surface.draw_text(
+            "NET",
+            pad,
+            foot_y,
+            44.0 * s,
+            18.0 * s,
+            theme.font_family,
+            11.0 * s,
+            true,
+            theme.text_muted,
+            TextAlign::Left,
+        );
+        let net_txt = format!(
+            "↓ {}   ↑ {}",
+            format_net_rate(inner.stats.net_down_bps),
+            format_net_rate(inner.stats.net_up_bps)
+        );
+        surface.draw_text(
+            &net_txt,
+            pad + 44.0 * s,
+            foot_y,
+            content_w - 44.0 * s,
+            18.0 * s,
+            theme.font_family,
+            11.0 * s,
+            false,
+            theme.good,
+            TextAlign::Right,
+        );
+        foot_y += 24.0 * s;
+    }
+
+    // Focus note pill
+    if !inner.config.widget_note.trim().is_empty() {
+        surface.fill_rounded_rect(pad, foot_y, content_w, 24.0 * s, 6.0 * s, theme.surface);
+        surface.draw_text(
+            inner.config.widget_note.trim(),
+            pad + 8.0 * s,
+            foot_y,
+            content_w - 16.0 * s,
+            24.0 * s,
+            theme.font_family,
+            10.5 * s,
+            false,
+            theme.text_muted,
+            TextAlign::Center,
+        );
     }
 
     let _ = surface.end_draw();

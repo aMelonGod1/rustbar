@@ -4,11 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
@@ -23,32 +20,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::bar::{
-    CMD_CYCLE_POSITION, CMD_CYCLE_THEME, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_SET_POSITION,
-    CMD_SET_THEME, CMD_TOGGLE_BORDERS, CMD_TOGGLE_GAME_MODE, CMD_TOGGLE_WIDGET, WM_APP_CMD,
+    CMD_CYCLE_POSITION, CMD_CYCLE_THEME, CMD_EXPORT_PRESET, CMD_IMPORT_PRESET, CMD_OPEN_CLIPBOARD,
+    CMD_OPEN_SETTINGS, CMD_QUIT, CMD_SET_POSITION, CMD_SET_THEME, CMD_SNAP_ZONE,
+    CMD_START_COLOR_PICKER, CMD_TOAST_MESSAGE, CMD_TOGGLE_ALWAYS_ON_TOP, CMD_TOGGLE_BORDERS,
+    CMD_TOGGLE_GAME_MODE, CMD_TOGGLE_WIDGET, WM_APP_CMD,
 };
+use crate::calc::evaluate_query;
+use crate::clipboard::ClipboardHistory;
 use crate::config::{AppConfig, BarPosition, ThemeKind};
+use crate::frecency::{fuzzy_score, search_files_fast, FrecencyStore};
 use crate::render::{
     apply_window_style, get_window_dpi_scale, D2dFactories, D2dSurface, HitRect, TextAlign,
 };
+use crate::telemetry::enumerate_monitors;
 use crate::theme::theme_for_config;
 
 const MAX_VISIBLE_RESULTS: usize = 8;
 
 #[derive(Clone)]
-enum EntryKind {
-    App(PathBuf),
+enum ResultItem {
+    Calc {
+        display: String,
+        copy_value: String,
+    },
+    Clip {
+        preview: String,
+        full_text: String,
+    },
+    File {
+        name: String,
+        path: String,
+    },
     Command {
+        name: String,
+        desc: &'static str,
         cmd_id: usize,
         lparam: isize,
-        desc: &'static str,
+    },
+    App {
+        name: String,
+        path: PathBuf,
     },
 }
 
 #[derive(Clone)]
-struct LauncherEntry {
+struct StaticEntry {
     name: String,
     name_lower: String,
-    kind: EntryKind,
+    is_cmd: bool,
+    item: ResultItem,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LauncherMode {
+    Normal,
+    Clipboard,
 }
 
 struct LauncherInner {
@@ -56,9 +82,12 @@ struct LauncherInner {
     controller_hwnd: HWND,
     surface: Option<D2dSurface>,
     config: AppConfig,
+    mode: LauncherMode,
     query: String,
-    entries: Vec<LauncherEntry>,
-    filtered: Vec<usize>,
+    entries: Vec<StaticEntry>,
+    clipboard_snapshot: Vec<String>,
+    results: Vec<ResultItem>,
+    frecency: FrecencyStore,
     selected: usize,
     row_hits: Vec<HitRect>,
     visible: bool,
@@ -93,7 +122,7 @@ impl LauncherWindow {
             };
             RegisterClassExW(&wc);
 
-            let (x, y, w, h) = compute_launcher_rect(1.0);
+            let (x, y, w, h) = compute_launcher_rect(config, 1.0);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name,
@@ -110,7 +139,7 @@ impl LauncherWindow {
             )?;
 
             let s = get_window_dpi_scale(hwnd);
-            let (rx, ry, rw, rh) = compute_launcher_rect(s);
+            let (rx, ry, rw, rh) = compute_launcher_rect(config, s);
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, rx, ry, rw, rh, Default::default());
 
             let colors = theme_for_config(config);
@@ -120,6 +149,7 @@ impl LauncherWindow {
                 D2dSurface::with_factories(hwnd, rw.max(1) as u32, rh.max(1) as u32, factories).ok();
 
             let entries = build_index();
+            let frecency = FrecencyStore::load();
 
             LAUNCHER_STATE.with(|cell| {
                 let mut inner = LauncherInner {
@@ -127,9 +157,12 @@ impl LauncherWindow {
                     controller_hwnd,
                     surface,
                     config: config.clone(),
+                    mode: LauncherMode::Normal,
                     query: String::new(),
                     entries,
-                    filtered: Vec::new(),
+                    clipboard_snapshot: Vec::new(),
+                    results: Vec::new(),
+                    frecency,
                     selected: 0,
                     row_hits: Vec::with_capacity(MAX_VISIBLE_RESULTS),
                     visible: false,
@@ -169,26 +202,33 @@ impl LauncherWindow {
         }
     }
 
-    pub fn toggle(&self) {
+    pub fn toggle(&self, config: &AppConfig) {
         let currently_visible = LAUNCHER_STATE.with(|cell| {
             cell.try_borrow()
                 .ok()
-                .and_then(|g| g.as_ref().map(|i| i.visible))
+                .and_then(|g| g.as_ref().map(|i| i.visible && i.mode == LauncherMode::Normal))
                 .unwrap_or(false)
         });
         if currently_visible {
             self.hide();
         } else {
-            self.show();
+            self.show_mode(config, LauncherMode::Normal, &[]);
         }
     }
 
-    pub fn show(&self) {
+    pub fn show_clipboard(&self, config: &AppConfig, items: &[String]) {
+        self.show_mode(config, LauncherMode::Clipboard, items);
+    }
+
+    fn show_mode(&self, config: &AppConfig, mode: LauncherMode, clip_items: &[String]) {
         let s = get_window_dpi_scale(self.hwnd);
-        let (x, y, w, h) = compute_launcher_rect(s);
+        let (x, y, w, h) = compute_launcher_rect(config, s);
         LAUNCHER_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(inner) = guard.as_mut() {
+                    inner.config = config.clone();
+                    inner.mode = mode;
+                    inner.clipboard_snapshot = clip_items.to_vec();
                     inner.query.clear();
                     inner.selected = 0;
                     inner.visible = true;
@@ -228,53 +268,56 @@ impl LauncherWindow {
     }
 }
 
-fn compute_launcher_rect(scale: f32) -> (i32, i32, i32, i32) {
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let work = unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            }
-        }
+fn compute_launcher_rect(config: &AppConfig, scale: f32) -> (i32, i32, i32, i32) {
+    let monitors = enumerate_monitors();
+    let mon = monitors
+        .get(config.target_monitor)
+        .or_else(|| monitors.first())
+        .cloned();
+    let (wl, wt, wr, wb) = match mon {
+        Some(m) => (m.work_left, m.work_top, m.work_right, m.work_bottom),
+        None => (0, 0, 1920, 1040),
     };
 
-    let w = (560.0 * scale).round() as i32;
-    let h = (420.0 * scale).round() as i32;
-    let x = work.left + ((work.right - work.left) - w) / 2;
-    let y = work.top + ((work.bottom - work.top) - h) / 3;
+    let w = (580.0 * scale).round() as i32;
+    let h = (430.0 * scale).round() as i32;
+    let x = wl + ((wr - wl) - w) / 2;
+    let y = wt + ((wb - wt) - h) / 3;
     (x, y, w, h)
 }
 
-fn build_index() -> Vec<LauncherEntry> {
+fn build_index() -> Vec<StaticEntry> {
     let mut entries = Vec::new();
 
-    let commands: [(&str, usize, isize, &'static str); 7] = [
-        (">settings", CMD_OPEN_SETTINGS, 0, "Open rustbar visual Settings window"),
-        (">theme", CMD_CYCLE_THEME, 0, "Cycle theme (or >theme glass/mono/cyber/pastel)"),
+    let commands: [(&str, usize, isize, &'static str); 16] = [
+        (">settings", CMD_OPEN_SETTINGS, 0, "Open rustbar visual Settings UI"),
+        (">clip", CMD_OPEN_CLIPBOARD, 0, "Open Clipboard History (Ctrl+Shift+V)"),
+        (">color", CMD_START_COLOR_PICKER, 0, "Pick screen color (Ctrl+Shift+C)"),
+        (">top", CMD_TOGGLE_ALWAYS_ON_TOP, 0, "Toggle Always-on-Top (Ctrl+Win+T)"),
+        (">snap left", CMD_SNAP_ZONE, 0, "Snap active window to Left Half"),
+        (">snap right", CMD_SNAP_ZONE, 1, "Snap active window to Right Half"),
+        (">snap center", CMD_SNAP_ZONE, 8, "Snap active window to Center Focus"),
+        (">snap max", CMD_SNAP_ZONE, 9, "Maximize active window cleanly"),
+        (">theme", CMD_CYCLE_THEME, 0, "Cycle theme (or >theme mocha/tokyo/cyber)"),
         (">pos", CMD_CYCLE_POSITION, 0, "Cycle position (or >pos pill/slim/dock/taskbar)"),
-        (">widget", CMD_TOGGLE_WIDGET, 0, "Toggle desktop widget"),
-        (">borders", CMD_TOGGLE_BORDERS, 0, "Toggle active window borders"),
+        (">widget", CMD_TOGGLE_WIDGET, 0, "Toggle floating desktop widget"),
+        (">borders", CMD_TOGGLE_BORDERS, 0, "Toggle Win11 active window borders"),
         (">game", CMD_TOGGLE_GAME_MODE, 0, "Toggle Game Mode + FPS HUD"),
+        (">export", CMD_EXPORT_PRESET, 0, "Export config preset JSON to clipboard"),
+        (">import", CMD_IMPORT_PRESET, 0, "Import config preset JSON from clipboard"),
         (">quit", CMD_QUIT, 0, "Exit rustbar cleanly"),
     ];
 
     for (name, cmd_id, lparam, desc) in commands {
-        entries.push(LauncherEntry {
+        entries.push(StaticEntry {
             name: name.to_string(),
             name_lower: name.to_ascii_lowercase(),
-            kind: EntryKind::Command {
+            is_cmd: true,
+            item: ResultItem::Command {
+                name: name.to_string(),
+                desc,
                 cmd_id,
                 lparam,
-                desc,
             },
         });
     }
@@ -300,7 +343,7 @@ fn build_index() -> Vec<LauncherEntry> {
 fn scan_dir_recursive(
     dir: &Path,
     seen: &mut HashSet<String>,
-    out: &mut Vec<LauncherEntry>,
+    out: &mut Vec<StaticEntry>,
     depth: usize,
 ) {
     if depth > 4 {
@@ -329,132 +372,146 @@ fn scan_dir_recursive(
             continue;
         }
         if seen.insert(lower.clone()) {
-            out.push(LauncherEntry {
+            out.push(StaticEntry {
                 name: stem.to_string(),
                 name_lower: lower,
-                kind: EntryKind::App(path),
+                is_cmd: false,
+                item: ResultItem::App {
+                    name: stem.to_string(),
+                    path,
+                },
             });
         }
     }
 }
 
-fn score_match(haystack: &str, needle: &str) -> Option<i32> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if haystack == needle {
-        return Some(1000);
-    }
-    if haystack.starts_with(needle) {
-        return Some(800 - (haystack.len() as i32).min(200));
-    }
-    if let Some(pos) = haystack.find(needle) {
-        let bonus = if pos == 0 || haystack.as_bytes()[pos - 1] == b' ' {
-            100
-        } else {
-            0
-        };
-        return Some(500 + bonus - (pos as i32).min(200));
-    }
-    let mut n_chars = needle.chars();
-    let mut current = n_chars.next()?;
-    let mut matched = 0i32;
-    for ch in haystack.chars() {
-        if ch == current {
-            matched += 1;
-            match n_chars.next() {
-                Some(next) => current = next,
-                None => return Some(200 + matched - (haystack.len() as i32).min(100)),
+fn rebuild_filter(inner: &mut LauncherInner) {
+    inner.results.clear();
+    let q_raw = inner.query.trim();
+    let q_lower = q_raw.to_ascii_lowercase();
+
+    // 1. Clipboard History Mode
+    if inner.mode == LauncherMode::Clipboard {
+        for text in &inner.clipboard_snapshot {
+            if !q_lower.is_empty() && !text.to_ascii_lowercase().contains(&q_lower) {
+                continue;
+            }
+            let single_line: String = text
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+                .take(96)
+                .collect();
+            inner.results.push(ResultItem::Clip {
+                preview: single_line.trim().to_string(),
+                full_text: text.clone(),
+            });
+            if inner.results.len() >= MAX_VISIBLE_RESULTS {
+                break;
             }
         }
+        clamp_selection(inner);
+        return;
     }
-    None
-}
 
-fn rebuild_filter(inner: &mut LauncherInner) {
-    let q = inner.query.trim().to_ascii_lowercase();
-    let command_mode = q.starts_with('>');
-    let cmd_token = if command_mode {
-        q.split_whitespace().next().unwrap_or("")
+    // 2. File Search Mode (`f <query>`)
+    if let Some(file_q) = q_raw.strip_prefix("f ").or_else(|| q_raw.strip_prefix("F ")) {
+        let fq = file_q.trim();
+        if !fq.is_empty() {
+            for m in search_files_fast(fq, MAX_VISIBLE_RESULTS) {
+                inner.results.push(ResultItem::File {
+                    name: m.name,
+                    path: m.path,
+                });
+            }
+            clamp_selection(inner);
+            return;
+        }
+    }
+
+    // 3. Inline Calculator & Unit Converter (always shown at index 0!)
+    if let Some(calc) = evaluate_query(q_raw) {
+        inner.results.push(ResultItem::Calc {
+            display: calc.display,
+            copy_value: calc.copy_value,
+        });
+    }
+
+    // 4. Commands (`>`) or Fuzzy + Frecency App Search
+    let command_mode = q_lower.starts_with('>');
+    let match_token = if command_mode {
+        q_lower.as_str()
     } else {
-        q.as_str()
+        q_lower.as_str()
     };
 
     let mut scored: Vec<(i32, usize)> = Vec::new();
     for (idx, entry) in inner.entries.iter().enumerate() {
-        let is_cmd = matches!(entry.kind, EntryKind::Command { .. });
-        if command_mode && !is_cmd {
+        if command_mode && !entry.is_cmd {
             continue;
         }
-        if !command_mode && q.is_empty() && is_cmd {
+        if !command_mode && q_lower.is_empty() && entry.is_cmd {
             continue;
         }
-        if let Some(sc) = score_match(&entry.name_lower, cmd_token) {
-            scored.push((sc, idx));
+        if let Some(base_score) = fuzzy_score(match_token, &entry.name) {
+            let frec = inner.frecency.score(&entry.name_lower) as i32;
+            scored.push((base_score + frec * 6, idx));
         }
     }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    inner.filtered = scored
-        .into_iter()
-        .take(MAX_VISIBLE_RESULTS)
-        .map(|(_, i)| i)
-        .collect();
+    let remaining = MAX_VISIBLE_RESULTS.saturating_sub(inner.results.len());
+    for (_, idx) in scored.into_iter().take(remaining) {
+        inner.results.push(inner.entries[idx].item.clone());
+    }
 
-    if inner.filtered.is_empty() {
+    clamp_selection(inner);
+}
+
+fn clamp_selection(inner: &mut LauncherInner) {
+    if inner.results.is_empty() {
         inner.selected = 0;
-    } else if inner.selected >= inner.filtered.len() {
-        inner.selected = inner.filtered.len() - 1;
+    } else if inner.selected >= inner.results.len() {
+        inner.selected = inner.results.len() - 1;
     }
 }
 
 fn execute_selected(inner: &mut LauncherInner) {
     let q_trim = inner.query.trim().to_string();
 
-    if q_trim.starts_with('>') {
+    // Direct parameterized commands: `>theme <name>`, `>pos <name>`
+    if inner.mode == LauncherMode::Normal && q_trim.starts_with('>') {
         let mut parts = q_trim.splitn(2, char::is_whitespace);
         let head = parts.next().unwrap_or("").to_ascii_lowercase();
         let arg = parts.next().unwrap_or("").trim();
         if head == ">theme" && !arg.is_empty() {
             if let Some(t) = ThemeKind::from_str_loose(arg) {
-                let idx = match t {
-                    ThemeKind::FrostedGlass => 0,
-                    ThemeKind::MinimalistMono => 1,
-                    ThemeKind::TerminalCyber => 2,
-                    ThemeKind::CozyPastel => 3,
-                };
-                let ctrl = inner.controller_hwnd;
-                inner.visible = false;
-                unsafe {
-                    let _ = ShowWindow(inner.hwnd, SW_HIDE);
-                    let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_SET_THEME), LPARAM(idx));
+                if let Some(idx) = ThemeKind::ALL.iter().position(|&k| k == t) {
+                    let ctrl = inner.controller_hwnd;
+                    inner.visible = false;
+                    unsafe {
+                        let _ = ShowWindow(inner.hwnd, SW_HIDE);
+                        let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_SET_THEME), LPARAM(idx as isize));
+                    }
+                    return;
                 }
-                return;
             }
         }
         if head == ">pos" && !arg.is_empty() {
             if let Some(p) = BarPosition::from_str_loose(arg) {
-                let idx = match p {
-                    BarPosition::TopPill => 0,
-                    BarPosition::TopSlim => 1,
-                    BarPosition::BottomDock => 2,
-                    BarPosition::BottomSlim => 3,
-                };
-                let ctrl = inner.controller_hwnd;
-                inner.visible = false;
-                unsafe {
-                    let _ = ShowWindow(inner.hwnd, SW_HIDE);
-                    let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_SET_POSITION), LPARAM(idx));
+                if let Some(idx) = BarPosition::ALL.iter().position(|&k| k == p) {
+                    let ctrl = inner.controller_hwnd;
+                    inner.visible = false;
+                    unsafe {
+                        let _ = ShowWindow(inner.hwnd, SW_HIDE);
+                        let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_SET_POSITION), LPARAM(idx as isize));
+                    }
+                    return;
                 }
-                return;
             }
         }
     }
 
-    let Some(&entry_idx) = inner.filtered.get(inner.selected) else {
-        return;
-    };
-    let Some(entry) = inner.entries.get(entry_idx).cloned() else {
+    let Some(item) = inner.results.get(inner.selected).cloned() else {
         return;
     };
 
@@ -465,11 +522,38 @@ fn execute_selected(inner: &mut LauncherInner) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 
-    match entry.kind {
-        EntryKind::Command { cmd_id, lparam, .. } => unsafe {
+    match item {
+        ResultItem::Calc { copy_value, .. } => {
+            let _ = ClipboardHistory::copy_text(&copy_value);
+            unsafe {
+                let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_TOAST_MESSAGE), LPARAM(1));
+            }
+        }
+        ResultItem::Clip { full_text, .. } => {
+            let _ = ClipboardHistory::copy_text(&full_text);
+            unsafe {
+                let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(CMD_TOAST_MESSAGE), LPARAM(2));
+            }
+        }
+        ResultItem::File { path, .. } => {
+            let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+        ResultItem::Command { cmd_id, lparam, .. } => unsafe {
             let _ = PostMessageW(ctrl, WM_APP_CMD, WPARAM(cmd_id), LPARAM(lparam));
         },
-        EntryKind::App(path) => {
+        ResultItem::App { name, path } => {
+            inner.frecency.record_use(&name.to_ascii_lowercase());
+            inner.frecency.save();
             let path_str = path.to_string_lossy();
             let wide: Vec<u16> = path_str.encode_utf16().chain(Some(0)).collect();
             unsafe {
@@ -512,10 +596,9 @@ fn paint_launcher(inner: &mut LauncherInner) {
     surface.fill_rounded_rect(pad, input_y, content_w, input_h, input_r, theme.surface);
     surface.stroke_rounded_rect(pad, input_y, content_w, input_h, input_r, 1.0, theme.border);
 
-    let prompt_text = if inner.query.is_empty() {
-        "Search apps or type >settings, >theme, >pos, >game, >quit..."
-    } else {
-        inner.query.as_str()
+    let placeholder = match inner.mode {
+        LauncherMode::Clipboard => "Filter clipboard history (Enter to copy)...",
+        LauncherMode::Normal => "Apps, math (2+2, 10km to mi), f <file>, or >cmd...",
     };
     let prompt_color = if inner.query.is_empty() {
         theme.text_muted
@@ -523,9 +606,9 @@ fn paint_launcher(inner: &mut LauncherInner) {
         theme.text
     };
     let display_query = if inner.query.is_empty() {
-        prompt_text.to_string()
+        placeholder.to_string()
     } else {
-        format!("{}|", prompt_text)
+        format!("{}|", inner.query)
     };
     surface.draw_text(
         &display_query,
@@ -534,7 +617,7 @@ fn paint_launcher(inner: &mut LauncherInner) {
         content_w - 28.0 * s,
         input_h,
         theme.font_family,
-        15.0 * s,
+        14.5 * s,
         !inner.query.is_empty(),
         prompt_color,
         TextAlign::Left,
@@ -545,9 +628,13 @@ fn paint_launcher(inner: &mut LauncherInner) {
     let row_gap = 4.0 * s;
     let row_r = (theme.corner_radius * 0.55 * s).min(row_h * 0.5);
 
-    if inner.filtered.is_empty() {
+    if inner.results.is_empty() {
+        let empty_msg = match inner.mode {
+            LauncherMode::Clipboard => "Clipboard history is empty",
+            LauncherMode::Normal => "No matching apps, files, or commands",
+        };
         surface.draw_text(
-            "No matching apps or commands",
+            empty_msg,
             pad,
             list_y + 20.0 * s,
             content_w,
@@ -559,8 +646,7 @@ fn paint_launcher(inner: &mut LauncherInner) {
             TextAlign::Center,
         );
     } else {
-        for (row_idx, &entry_idx) in inner.filtered.iter().enumerate() {
-            let entry = &inner.entries[entry_idx];
+        for (row_idx, item) in inner.results.iter().enumerate() {
             let ry = list_y + (row_idx as f32) * (row_h + row_gap);
             if ry + row_h > h - 28.0 * s {
                 break;
@@ -575,31 +661,51 @@ fn paint_launcher(inner: &mut LauncherInner) {
             let fg = if is_sel { theme.bg } else { theme.text };
             let sub_fg = if is_sel { theme.bg } else { theme.text_muted };
 
-            let (badge, subtitle) = match &entry.kind {
-                EntryKind::Command { desc, .. } => ("CMD", *desc),
-                EntryKind::App(_) => ("APP", ""),
+            let (title, subtitle, badge) = match item {
+                ResultItem::Calc { display, .. } => (
+                    format!("= {}", display),
+                    "Enter to copy result".to_string(),
+                    "CALC",
+                ),
+                ResultItem::Clip { preview, .. } => (preview.clone(), String::new(), "CLIP"),
+                ResultItem::File { name, path } => (name.clone(), path.clone(), "FILE"),
+                ResultItem::Command { name, desc, .. } => (name.clone(), (*desc).to_string(), "CMD"),
+                ResultItem::App { name, .. } => (name.clone(), String::new(), "APP"),
             };
 
-            let badge_w = 46.0 * s;
-            surface.draw_text(
-                &entry.name,
-                pad + 12.0 * s,
-                ry,
-                content_w - badge_w - 28.0 * s,
-                row_h,
-                theme.font_family,
-                13.5 * s,
-                is_sel,
-                fg,
-                TextAlign::Left,
-            );
-
-            if !subtitle.is_empty() {
+            let badge_w = 48.0 * s;
+            if subtitle.is_empty() {
                 surface.draw_text(
-                    subtitle,
-                    pad + 115.0 * s,
+                    &title,
+                    pad + 12.0 * s,
                     ry,
-                    content_w - 125.0 * s - badge_w,
+                    content_w - badge_w - 28.0 * s,
+                    row_h,
+                    theme.font_family,
+                    13.5 * s,
+                    is_sel,
+                    fg,
+                    TextAlign::Left,
+                );
+            } else {
+                let title_w = 165.0 * s;
+                surface.draw_text(
+                    &title,
+                    pad + 12.0 * s,
+                    ry,
+                    title_w,
+                    row_h,
+                    theme.font_family,
+                    13.5 * s,
+                    is_sel || matches!(item, ResultItem::Calc { .. }),
+                    fg,
+                    TextAlign::Left,
+                );
+                surface.draw_text(
+                    &subtitle,
+                    pad + title_w + 18.0 * s,
+                    ry,
+                    (content_w - title_w - badge_w - 30.0 * s).max(10.0),
                     row_h,
                     theme.font_family,
                     11.0 * s,
@@ -629,7 +735,7 @@ fn paint_launcher(inner: &mut LauncherInner) {
     }
 
     surface.draw_text(
-        "Enter: Launch   •   Up/Down: Navigate   •   Esc: Close   •   >settings: Customize",
+        "Enter: Run/Copy   •   f <name>: Files   •   >cmd: Controls   •   Esc: Close",
         pad,
         h - 24.0 * s,
         content_w,
@@ -707,9 +813,9 @@ unsafe extern "system" fn launcher_wndproc(
                 LAUNCHER_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(inner) = guard.as_mut() {
-                            if !inner.filtered.is_empty() {
+                            if !inner.results.is_empty() {
                                 inner.selected = if inner.selected == 0 {
-                                    inner.filtered.len() - 1
+                                    inner.results.len() - 1
                                 } else {
                                     inner.selected - 1
                                 };
@@ -722,8 +828,8 @@ unsafe extern "system" fn launcher_wndproc(
                 LAUNCHER_STATE.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(inner) = guard.as_mut() {
-                            if !inner.filtered.is_empty() {
-                                inner.selected = (inner.selected + 1) % inner.filtered.len();
+                            if !inner.results.is_empty() {
+                                inner.selected = (inner.selected + 1) % inner.results.len();
                                 repaint = true;
                             }
                         }
@@ -759,7 +865,7 @@ unsafe extern "system" fn launcher_wndproc(
                                 repaint = true;
                             }
                         } else if let Some(ch) = char::from_u32(ch_u32) {
-                            if !ch.is_control() && inner.query.len() < 80 {
+                            if !ch.is_control() && inner.query.len() < 96 {
                                 inner.query.push(ch);
                                 inner.selected = 0;
                                 rebuild_filter(inner);
@@ -782,7 +888,7 @@ unsafe extern "system" fn launcher_wndproc(
                     if let Some(inner) = guard.as_mut() {
                         if let Some(hit) = inner.row_hits.iter().find(|r| r.contains(px, py)) {
                             let idx = hit.id as usize;
-                            if inner.selected != idx && idx < inner.filtered.len() {
+                            if inner.selected != idx && idx < inner.results.len() {
                                 inner.selected = idx;
                                 repaint = true;
                             }
@@ -802,7 +908,7 @@ unsafe extern "system" fn launcher_wndproc(
                     if let Some(inner) = guard.as_mut() {
                         if let Some(hit) = inner.row_hits.iter().find(|r| r.contains(px, py)) {
                             let idx = hit.id as usize;
-                            if idx < inner.filtered.len() {
+                            if idx < inner.results.len() {
                                 inner.selected = idx;
                                 execute_selected(inner);
                             }

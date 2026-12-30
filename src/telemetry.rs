@@ -2,9 +2,25 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::Instant;
 
-use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, FreeLibrary, HMODULE, HWND};
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+use windows::core::{s, w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, BOOL, ERROR_SUCCESS, FILETIME, HMODULE, HWND, LPARAM, RECT,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_TIMING_INFO,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
@@ -12,8 +28,15 @@ use windows::Win32::System::Performance::{
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::GetSystemTimes;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+use windows::Win32::System::Threading::{
+    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, IsZoomed, GWL_EXSTYLE,
+    GWL_STYLE, MONITORINFOF_PRIMARY, WS_CHILD, WS_EX_TOOLWINDOW,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemStats {
@@ -27,6 +50,462 @@ pub struct SystemStats {
     pub gpu_percent: Option<u32>,
     pub gpu_temp_c: Option<u32>,
     pub fps: Option<u32>,
+    pub net_down_bps: u64,
+    pub net_up_bps: u64,
+    pub volume_percent: Option<u8>,
+    pub volume_muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+    pub is_primary: bool,
+}
+
+/// Formats a bytes-per-second rate in compact TrafficMonitor style
+/// (e.g. `"0K"`, `"420K"`, `"3.4M"`, `"1.2G"`).
+pub fn format_net_rate(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    if bps < 1024 * 1024 {
+        format!("{}K", bps / 1024)
+    } else if bps < 1024 * 1024 * 1024 {
+        let mb = bps as f64 / MB;
+        if mb >= 100.0 {
+            format!("{:.0}M", mb)
+        } else {
+            format!("{:.1}M", mb)
+        }
+    } else {
+        let _ = KB;
+        format!("{:.1}G", bps as f64 / GB)
+    }
+}
+
+// --- Pure User-Space Network Speed Tracker (iphlpapi GetIfTable2) ---
+
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+const IF_TYPE_TUNNEL: u32 = 131;
+
+struct NetSpeedTracker {
+    prev_in: u64,
+    prev_out: u64,
+    prev_time: Option<Instant>,
+    last_down_bps: u64,
+    last_up_bps: u64,
+}
+
+impl NetSpeedTracker {
+    fn new() -> Self {
+        let mut tracker = Self {
+            prev_in: 0,
+            prev_out: 0,
+            prev_time: None,
+            last_down_bps: 0,
+            last_up_bps: 0,
+        };
+        if let Some((rx, tx)) = read_net_octets() {
+            tracker.prev_in = rx;
+            tracker.prev_out = tx;
+            tracker.prev_time = Some(Instant::now());
+        }
+        tracker
+    }
+
+    fn sample(&mut self) -> (u64, u64) {
+        let Some((rx, tx)) = read_net_octets() else {
+            return (self.last_down_bps, self.last_up_bps);
+        };
+
+        let now = Instant::now();
+        if let Some(prev_t) = self.prev_time {
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt >= 0.25 {
+                let down_delta = rx.saturating_sub(self.prev_in);
+                let up_delta = tx.saturating_sub(self.prev_out);
+                self.last_down_bps = (down_delta as f64 / dt).round() as u64;
+                self.last_up_bps = (up_delta as f64 / dt).round() as u64;
+                self.prev_in = rx;
+                self.prev_out = tx;
+                self.prev_time = Some(now);
+            }
+        } else {
+            self.prev_in = rx;
+            self.prev_out = tx;
+            self.prev_time = Some(now);
+        }
+
+        (self.last_down_bps, self.last_up_bps)
+    }
+}
+
+fn read_net_octets() -> Option<(u64, u64)> {
+    unsafe {
+        let mut table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table_ptr) != ERROR_SUCCESS || table_ptr.is_null() {
+            return None;
+        }
+
+        let table = &*table_ptr;
+        let count = table.NumEntries as usize;
+        let rows = std::slice::from_raw_parts(table.Table.as_ptr(), count);
+
+        let mut total_in: u64 = 0;
+        let mut total_out: u64 = 0;
+
+        for row in rows {
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.Type == IF_TYPE_TUNNEL {
+                continue;
+            }
+            // Skip virtual/software filter miniports without a hardware MAC address.
+            if row.PhysicalAddressLength == 0 {
+                continue;
+            }
+            total_in = total_in.saturating_add(row.InOctets);
+            total_out = total_out.saturating_add(row.OutOctets);
+        }
+
+        FreeMibTable(table_ptr as *const c_void);
+        Some((total_in, total_out))
+    }
+}
+
+// --- Core Audio Master Volume Control (IMMDeviceEnumerator + IAudioEndpointVolume) ---
+
+fn with_endpoint_volume<F, T>(f: F) -> Option<T>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Option<T>,
+{
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr == S_OK || hr == S_FALSE;
+        if !need_uninit && hr != RPC_E_CHANGED_MODE {
+            return None;
+        }
+
+        let result = (|| {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .ok()?;
+            let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
+            f(&endpoint)
+        })();
+
+        if need_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// Returns `(volume_percent_0_to_100, is_muted)` for the default render audio endpoint.
+pub fn get_master_volume() -> Option<(u8, bool)> {
+    with_endpoint_volume(|ep| unsafe {
+        let scalar = ep.GetMasterVolumeLevelScalar().ok()?;
+        let muted = ep.GetMute().ok()?.as_bool();
+        let pct = (scalar * 100.0).round().clamp(0.0, 100.0) as u8;
+        Some((pct, muted))
+    })
+}
+
+/// Adjusts the default render audio endpoint volume by `delta_pct` (clamped 0..=100).
+/// Unmutes automatically if `delta_pct > 0` while muted. Returns updated `(percent, muted)`.
+pub fn adjust_master_volume(delta_pct: i32) -> Option<(u8, bool)> {
+    with_endpoint_volume(|ep| unsafe {
+        let cur = ep.GetMasterVolumeLevelScalar().ok()?;
+        let mut muted = ep.GetMute().ok()?.as_bool();
+        let next = (cur + (delta_pct as f32 / 100.0)).clamp(0.0, 1.0);
+        ep.SetMasterVolumeLevelScalar(next, std::ptr::null()).ok()?;
+        if delta_pct > 0 && muted {
+            if ep.SetMute(BOOL(0), std::ptr::null()).is_ok() {
+                muted = false;
+            }
+        }
+        let pct = (next * 100.0).round().clamp(0.0, 100.0) as u8;
+        Some((pct, muted))
+    })
+}
+
+/// Toggles mute on the default render audio endpoint. Returns updated `(percent, muted)`.
+pub fn toggle_master_mute() -> Option<(u8, bool)> {
+    with_endpoint_volume(|ep| unsafe {
+        let cur = ep.GetMasterVolumeLevelScalar().ok()?;
+        let muted = ep.GetMute().ok()?.as_bool();
+        let next_muted = !muted;
+        ep.SetMute(BOOL::from(next_muted), std::ptr::null()).ok()?;
+        let pct = (cur * 100.0).round().clamp(0.0, 100.0) as u8;
+        Some((pct, next_muted))
+    })
+}
+
+// --- Dynamic Bar & Auto Game Mode Window Inspection ---
+
+struct MaximizedCheckState {
+    self_pid: u32,
+    found: bool,
+}
+
+/// Returns `true` if any visible, non-cloaked top-level application window (excluding
+/// desktop/shell and `self_pid`) is currently maximized (`IsZoomed`).
+pub fn is_any_window_maximized(self_pid: u32) -> bool {
+    let mut state = MaximizedCheckState {
+        self_pid,
+        found: false,
+    };
+    let lparam = LPARAM(&mut state as *mut MaximizedCheckState as isize);
+    let _ = unsafe { EnumWindows(Some(maximized_enum_proc), lparam) };
+    state.found
+}
+
+unsafe extern "system" fn maximized_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut MaximizedCheckState);
+    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == state.self_pid {
+        return BOOL(1);
+    }
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    if (style & WS_CHILD.0) != 0 {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        size_of::<u32>() as u32,
+    );
+    if hr.is_ok() && cloaked != 0 {
+        return BOOL(1);
+    }
+
+    let mut class_buf = [0u16; 128];
+    let class_len = GetClassNameW(hwnd, &mut class_buf);
+    if class_len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_shell_or_desktop_class(&class_name) {
+            return BOOL(1);
+        }
+    }
+
+    state.found = true;
+    BOOL(0)
+}
+
+/// Returns `true` when a non-shell, non-excluded foreground application covers >= 99%
+/// of its monitor's full bounds (Rainmeter-style automatic fullscreen game detection).
+pub fn is_fullscreen_game_active(self_pid: u32, exclusions: &[String]) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindow(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == self_pid {
+            return false;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(fg, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if is_shell_or_desktop_class(&class_name) {
+                return false;
+            }
+        }
+
+        let exe = query_exe_name_lower(pid);
+        if exe == "explorer.exe" || exe == "searchhost.exe" || exe == "shellexperiencehost.exe" {
+            return false;
+        }
+        if !exe.is_empty()
+            && exclusions
+                .iter()
+                .any(|ex| ex.trim().eq_ignore_ascii_case(&exe))
+        {
+            return false;
+        }
+
+        let mut win_rect = RECT::default();
+        if GetWindowRect(fg, &mut win_rect).is_err() {
+            return false;
+        }
+
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return false;
+        }
+
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+
+        is_rect_fullscreen(
+            win_rect.left,
+            win_rect.top,
+            win_rect.right,
+            win_rect.bottom,
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_rect_fullscreen(
+    win_l: i32,
+    win_t: i32,
+    win_r: i32,
+    win_b: i32,
+    mon_l: i32,
+    mon_t: i32,
+    mon_r: i32,
+    mon_b: i32,
+) -> bool {
+    let mon_w = (mon_r as i64) - (mon_l as i64);
+    let mon_h = (mon_b as i64) - (mon_t as i64);
+    let win_w = (win_r as i64) - (win_l as i64);
+    let win_h = (win_b as i64) - (win_t as i64);
+    if mon_w <= 0 || mon_h <= 0 || win_w <= 0 || win_h <= 0 {
+        return false;
+    }
+
+    let inter_l = (win_l as i64).max(mon_l as i64);
+    let inter_t = (win_t as i64).max(mon_t as i64);
+    let inter_r = (win_r as i64).min(mon_r as i64);
+    let inter_b = (win_b as i64).min(mon_b as i64);
+
+    let inter_w = (inter_r - inter_l).max(0);
+    let inter_h = (inter_b - inter_t).max(0);
+    let inter_area = inter_w.saturating_mul(inter_h);
+    let mon_area = mon_w.saturating_mul(mon_h);
+
+    inter_area.saturating_mul(100) >= mon_area.saturating_mul(99)
+}
+
+/// Enumerates all active display monitors via `EnumDisplayMonitors`.
+/// Sorts so the primary monitor is always at index `0`.
+pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    let lparam = LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize);
+    let _ = unsafe { EnumDisplayMonitors(HDC::default(), None, Some(monitor_enum_proc), lparam) };
+
+    monitors.sort_by(|a, b| {
+        (!a.is_primary)
+            .cmp(&(!b.is_primary))
+            .then_with(|| a.left.cmp(&b.left))
+            .then_with(|| a.top.cmp(&b.top))
+    });
+    for (idx, m) in monitors.iter_mut().enumerate() {
+        m.index = idx;
+    }
+    monitors
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let monitors = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        monitors.push(MonitorInfo {
+            index: monitors.len(),
+            left: mi.rcMonitor.left,
+            top: mi.rcMonitor.top,
+            right: mi.rcMonitor.right,
+            bottom: mi.rcMonitor.bottom,
+            work_left: mi.rcWork.left,
+            work_top: mi.rcWork.top,
+            work_right: mi.rcWork.right,
+            work_bottom: mi.rcWork.bottom,
+            is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        });
+    }
+    BOOL(1)
+}
+
+fn query_exe_name_lower(pid: u32) -> String {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+}
+
+fn is_shell_or_desktop_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationManager_DesktopShellWindow"
+            | "MultitaskingViewFrame"
+            | "TaskListThumbnailWnd"
+            | "XamlExplorerHostIslandWindow"
+    )
 }
 
 // --- Dynamic NVML FFI (zero C build dependencies, zero subprocess spawn) ---
@@ -274,7 +753,8 @@ impl DwmFpsTracker {
             if dt >= 0.25 {
                 let delta = frames.saturating_sub(prev_f);
                 let raw_fps = (delta as f64 / dt).round() as u32;
-                let max_cap = if info.rateRefresh.uiDenominator > 0 && info.rateRefresh.uiNumerator > 0 {
+                let max_cap = if info.rateRefresh.uiDenominator > 0 && info.rateRefresh.uiNumerator > 0
+                {
                     (info.rateRefresh.uiNumerator / info.rateRefresh.uiDenominator)
                         .saturating_add(5)
                         .max(60)
@@ -306,6 +786,7 @@ pub struct TelemetryCollector {
     pdh_attempted: bool,
     pdh: Option<PdhGpuMonitor>,
     fps_tracker: DwmFpsTracker,
+    net_tracker: NetSpeedTracker,
 }
 
 impl Default for TelemetryCollector {
@@ -326,6 +807,7 @@ impl TelemetryCollector {
             pdh_attempted: false,
             pdh: None,
             fps_tracker: DwmFpsTracker::new(),
+            net_tracker: NetSpeedTracker::new(),
         };
         // Establish initial CPU time baseline so the first sample_basic has a real delta.
         let _ = collector.read_cpu_percent();
@@ -337,6 +819,11 @@ impl TelemetryCollector {
         let (ram_used_gb, ram_total_gb, ram_percent) = read_memory();
         let (battery_percent, battery_charging) = read_battery();
         let active_title = read_active_window_title();
+        let (net_down_bps, net_up_bps) = self.net_tracker.sample();
+        let (volume_percent, volume_muted) = match get_master_volume() {
+            Some((pct, muted)) => (Some(pct), muted),
+            None => (None, false),
+        };
 
         SystemStats {
             cpu_percent,
@@ -349,6 +836,10 @@ impl TelemetryCollector {
             gpu_percent: None,
             gpu_temp_c: None,
             fps: None,
+            net_down_bps,
+            net_up_bps,
+            volume_percent,
+            volume_muted,
         }
     }
 
@@ -480,5 +971,35 @@ fn read_active_window_title() -> String {
         } else {
             String::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_net_rate_scales_cleanly() {
+        assert_eq!(format_net_rate(0), "0K");
+        assert_eq!(format_net_rate(512), "0K");
+        assert_eq!(format_net_rate(420 * 1024), "420K");
+        assert_eq!(format_net_rate(3_565_158), "3.4M");
+        assert_eq!(format_net_rate(1_288_490_188), "1.2G");
+    }
+
+    #[test]
+    fn is_rect_fullscreen_detects_coverage_threshold() {
+        // Exact 1920x1200 match
+        assert!(is_rect_fullscreen(0, 0, 1920, 1200, 0, 0, 1920, 1200));
+        // Borderless slightly larger than monitor
+        assert!(is_rect_fullscreen(-2, -2, 1922, 1202, 0, 0, 1920, 1200));
+        // 99.5% coverage
+        assert!(is_rect_fullscreen(0, 0, 1920, 1194, 0, 0, 1920, 1200));
+        // Windowed with taskbar (~95%) -> NOT fullscreen
+        assert!(!is_rect_fullscreen(0, 0, 1920, 1140, 0, 0, 1920, 1200));
+        // Small centered window -> NOT fullscreen
+        assert!(!is_rect_fullscreen(200, 150, 1400, 900, 0, 0, 1920, 1200));
+        // Degenerate zero-size rect
+        assert!(!is_rect_fullscreen(0, 0, 0, 0, 0, 0, 1920, 1200));
     }
 }

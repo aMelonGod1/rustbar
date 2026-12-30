@@ -1,11 +1,17 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
@@ -23,8 +29,47 @@ const RUN_VALUE_NAME: &str = "rustbar";
 pub struct OpenApp {
     pub hwnd: HWND,
     pub title: String,
+    #[allow(dead_code)]
+    pub exe_name: String,
     pub is_active: bool,
     pub is_minimized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub modified_secs: u64,
+}
+
+/// Returns the executable filename (e.g. `"Code.exe"`) for a process ID using
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, or an empty string if unavailable.
+pub fn process_exe_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or("").to_string()
+    }
 }
 
 struct EnumState {
@@ -55,9 +100,9 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(0);
     }
 
-    if !is_taskbar_window(hwnd, state.self_pid) {
+    let Some(pid) = taskbar_window_pid(hwnd, state.self_pid) else {
         return BOOL(1);
-    }
+    };
 
     let mut title_buf = [0u16; 256];
     let len = GetWindowTextW(hwnd, &mut title_buf);
@@ -71,12 +116,14 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
+    let exe_name = process_exe_name(pid);
     let is_minimized = IsIconic(hwnd).as_bool();
     let is_active = hwnd == state.fg_hwnd && !is_minimized;
 
     state.apps.push(OpenApp {
         hwnd,
         title,
+        exe_name,
         is_active,
         is_minimized,
     });
@@ -84,27 +131,27 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-unsafe fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
+unsafe fn taskbar_window_pid(hwnd: HWND, self_pid: u32) -> Option<u32> {
     if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
-        return false;
+        return None;
     }
 
     // Skip rustbar's own windows.
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 || pid == self_pid {
-        return false;
+        return None;
     }
 
     // Skip child windows and tool windows.
     let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
     if (style & WS_CHILD.0) != 0 {
-        return false;
+        return None;
     }
 
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return false;
+        return None;
     }
 
     // Skip owned windows unless explicitly marked WS_EX_APPWINDOW.
@@ -112,7 +159,7 @@ unsafe fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
     if !is_app_window {
         if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
             if !owner.0.is_null() {
-                return false;
+                return None;
             }
         }
     }
@@ -126,7 +173,7 @@ unsafe fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
         size_of::<u32>() as u32,
     );
     if hr.is_ok() && cloaked != 0 {
-        return false;
+        return None;
     }
 
     // Skip desktop and Windows shell surfaces.
@@ -135,11 +182,11 @@ unsafe fn is_taskbar_window(hwnd: HWND, self_pid: u32) -> bool {
     if class_len > 0 {
         let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
         if is_shell_or_desktop_class(&class_name) {
-            return false;
+            return None;
         }
     }
 
-    true
+    Some(pid)
 }
 
 fn is_shell_or_desktop_class(class_name: &str) -> bool {
@@ -200,6 +247,93 @@ pub fn activate_or_toggle_window(hwnd: HWND) {
         } else {
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+/// Resolves a known user folder name (`"Downloads"`, `"Documents"`, `"Desktop"`,
+/// `"Pictures"`, `"Videos"`, `"Music"`) under `%USERPROFILE%`, or accepts an
+/// explicit directory path.
+pub fn resolve_known_folder(name_or_path: &str) -> Option<PathBuf> {
+    let trimmed = name_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let known_sub = match trimmed.to_ascii_lowercase().as_str() {
+        "downloads" => Some("Downloads"),
+        "documents" => Some("Documents"),
+        "desktop" => Some("Desktop"),
+        "pictures" => Some("Pictures"),
+        "videos" => Some("Videos"),
+        "music" => Some("Music"),
+        _ => None,
+    };
+
+    if let Some(sub) = known_sub {
+        let profile = std::env::var_os("USERPROFILE")?;
+        let candidate = PathBuf::from(profile).join(sub);
+        return candidate.is_dir().then_some(candidate);
+    }
+
+    let explicit = PathBuf::from(trimmed);
+    explicit.is_dir().then_some(explicit)
+}
+
+/// Lists entries inside `path` for Folder Stacks popups.
+/// - When `sort_by_date` is `true`, sorts newest `modified_secs` first (tie-breaking A–Z).
+/// - When `sort_by_date` is `false`, sorts directories first then A–Z (case-insensitive).
+/// Skips `desktop.ini` and `.DS_Store`, and truncates to `limit`.
+pub fn list_folder_entries(path: &Path, sort_by_date: bool, limit: usize) -> Vec<FolderEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(read_dir) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case("desktop.ini") || name == ".DS_Store" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        entries.push(FolderEntry {
+            name,
+            path: entry.path().to_string_lossy().into_owned(),
+            is_dir,
+            modified_secs,
+        });
+    }
+
+    sort_folder_entries(&mut entries, sort_by_date);
+    entries.truncate(limit);
+    entries
+}
+
+fn sort_folder_entries(entries: &mut [FolderEntry], sort_by_date: bool) {
+    if sort_by_date {
+        entries.sort_by(|a, b| {
+            b.modified_secs
+                .cmp(&a.modified_secs)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    } else {
+        entries.sort_by(|a, b| {
+            (!a.is_dir)
+                .cmp(&(!b.is_dir))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
     }
 }
 
@@ -316,5 +450,75 @@ pub fn set_run_at_startup(enabled: bool) -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false);
         !still_exists
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(name: &str, is_dir: bool, modified_secs: u64) -> FolderEntry {
+        FolderEntry {
+            name: name.to_string(),
+            path: format!("C:\\test\\{name}"),
+            is_dir,
+            modified_secs,
+        }
+    }
+
+    #[test]
+    fn sort_folder_entries_by_date_puts_newest_first() {
+        let mut items = vec![
+            mk("old.txt", false, 100),
+            mk("newest.pdf", false, 500),
+            mk("mid_dir", true, 300),
+            mk("same_b.txt", false, 300),
+            mk("same_a.txt", false, 300),
+        ];
+        sort_folder_entries(&mut items, true);
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["newest.pdf", "mid_dir", "same_a.txt", "same_b.txt", "old.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_folder_entries_alphabetical_puts_dirs_first() {
+        let mut items = vec![
+            mk("zebra.txt", false, 999),
+            mk("alpha.txt", false, 10),
+            mk("BetaDir", true, 50),
+            mk("alphaDir", true, 1),
+        ];
+        sort_folder_entries(&mut items, false);
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["alphaDir", "BetaDir", "alpha.txt", "zebra.txt"]);
+    }
+
+    #[test]
+    fn list_folder_entries_filters_desktop_ini_and_respects_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustbar_folder_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(dir.join("b_file.txt"), b"b").unwrap();
+        std::fs::write(dir.join("a_file.txt"), b"a").unwrap();
+        std::fs::create_dir_all(dir.join("z_dir")).unwrap();
+
+        let alpha = list_folder_entries(&dir, false, 2);
+        assert_eq!(alpha.len(), 2);
+        assert_eq!(alpha[0].name, "z_dir");
+        assert!(alpha[0].is_dir);
+        assert_eq!(alpha[1].name, "a_file.txt");
+
+        let all = list_folder_entries(&dir, true, 10);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|e| !e.name.eq_ignore_ascii_case("desktop.ini")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

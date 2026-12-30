@@ -1,17 +1,19 @@
 use crate::theme::ThemeColors;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::core::{PCWSTR, Result};
-use windows::Win32::Foundation::{BOOL, D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Foundation::{BOOL, D2DERR_RECREATE_TARGET, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -27,7 +29,15 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetClassLongPtrW, SendMessageTimeoutW, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON,
+    ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
+};
 
 /// Horizontal alignment for DirectWrite text rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +149,202 @@ fn blend_color(base: D2D1_COLOR_F, overlay: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_
     }
 }
 
+/// Bounded LRU Direct2D1 window icon cache (max 64 entries, zero GDI/HICON leaks).
+pub struct IconCache {
+    max_entries: usize,
+    entries: VecDeque<(isize, Option<ID2D1Bitmap>)>,
+}
+
+impl IconCache {
+    pub const DEFAULT_CAPACITY: usize = 64;
+
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            max_entries: cap,
+            entries: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns a cached bitmap for `hwnd`, or extracts and caches it on miss.
+    pub fn get_or_extract(
+        &mut self,
+        target: &ID2D1HwndRenderTarget,
+        hwnd: HWND,
+    ) -> Option<ID2D1Bitmap> {
+        let key = hwnd.0 as isize;
+        if key == 0 {
+            return None;
+        }
+
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            if let Some(entry) = self.entries.remove(pos) {
+                let bmp = entry.1.clone();
+                self.entries.push_back(entry);
+                return bmp;
+            }
+        }
+
+        let extracted = extract_window_icon_bitmap(target, hwnd, 32);
+        if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, extracted.clone()));
+        extracted
+    }
+}
+
+fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
+    unsafe {
+        for icon_type in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
+            let mut result: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_type as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut result),
+            );
+            if ok.0 != 0 && result != 0 {
+                return Some(HICON(result as *mut c_void));
+            }
+        }
+
+        for index in [GCLP_HICONSM, GCLP_HICON] {
+            let raw = GetClassLongPtrW(hwnd, index);
+            if raw != 0 {
+                return Some(HICON(raw as *mut c_void));
+            }
+        }
+    }
+    None
+}
+
+/// Converts a window's shared `HICON` into a premultiplied BGRA `ID2D1Bitmap`,
+/// releasing all temporary GDI objects immediately before returning.
+fn extract_window_icon_bitmap(
+    target: &ID2D1HwndRenderTarget,
+    hwnd: HWND,
+    icon_px: u32,
+) -> Option<ID2D1Bitmap> {
+    let hicon = query_window_hicon(hwnd)?;
+    let size = icon_px.clamp(16, 64);
+
+    unsafe {
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.0.is_null() {
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) if !b.0.is_null() && !bits.is_null() => b,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+        };
+
+        let byte_len = (size * size * 4) as usize;
+        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
+
+        let old_obj = SelectObject(mem_dc, hbmp);
+        let draw_ok = DrawIconEx(
+            mem_dc,
+            0,
+            0,
+            hicon,
+            size as i32,
+            size as i32,
+            0,
+            None,
+            DI_NORMAL,
+        )
+        .is_ok();
+
+        let mut pixels = if draw_ok {
+            std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec()
+        } else {
+            Vec::new()
+        };
+
+        // Immediately release temporary GDI resources (never destroy shared window HICON).
+        SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+
+        if pixels.is_empty() {
+            return None;
+        }
+
+        let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+        if has_alpha {
+            // Premultiply RGB by alpha for Direct2D1 D2D1_ALPHA_MODE_PREMULTIPLIED.
+            for px in pixels.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                px[0] = ((px[0] as u16 * a) / 255) as u8;
+                px[1] = ((px[1] as u16 * a) / 255) as u8;
+                px[2] = ((px[2] as u16 * a) / 255) as u8;
+            }
+        } else {
+            // Legacy non-alpha icon fallback: mark visible non-black pixels opaque.
+            for px in pixels.chunks_exact_mut(4) {
+                if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                    px[3] = 255;
+                }
+            }
+        }
+
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+
+        target
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: size,
+                    height: size,
+                },
+                Some(pixels.as_ptr() as *const c_void),
+                size * 4,
+                &props,
+            )
+            .ok()
+    }
+}
+
 /// Hardware-accelerated Direct2D1 + DirectWrite drawing surface bound to a Win32 `HWND`.
 ///
 /// The render target DPI is pinned to `96.0` so drawing coordinates match physical client
@@ -149,6 +355,7 @@ pub struct D2dSurface {
     factories: D2dFactories,
     target: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
+    icon_cache: IconCache,
     width: u32,
     height: u32,
 }
@@ -176,6 +383,7 @@ impl D2dSurface {
             factories,
             target,
             brush,
+            icon_cache: IconCache::new(IconCache::DEFAULT_CAPACITY),
             width: w,
             height: h,
         })
@@ -257,6 +465,7 @@ impl D2dSurface {
         let res = unsafe { self.target.EndDraw(None, None) };
         if let Err(ref e) = res {
             if e.code() == D2DERR_RECREATE_TARGET {
+                self.icon_cache.clear();
                 let (target, brush) =
                     Self::create_target(&self.factories.d2d, self.hwnd, self.width, self.height)?;
                 self.target = target;
@@ -265,6 +474,38 @@ impl D2dSurface {
             }
         }
         res
+    }
+
+    /// Draws the cached Direct2D1 icon for `hwnd` at `(x, y)` scaled to `size x size`.
+    /// Returns `true` if an icon was drawn, or `false` if unavailable.
+    pub fn draw_window_icon(&mut self, hwnd: HWND, x: f32, y: f32, size: f32) -> bool {
+        if size <= 0.0 {
+            return false;
+        }
+        let Some(bitmap) = self.icon_cache.get_or_extract(&self.target, hwnd) else {
+            return false;
+        };
+        let dest = D2D_RECT_F {
+            left: x.round(),
+            top: y.round(),
+            right: (x + size).round(),
+            bottom: (y + size).round(),
+        };
+        unsafe {
+            self.target.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    /// Clears all cached window icon bitmaps.
+    pub fn clear_icon_cache(&mut self) {
+        self.icon_cache.clear();
     }
 
     pub fn clear(&self, color: D2D1_COLOR_F) {
@@ -377,7 +618,7 @@ impl D2dSurface {
         }
     }
 
-    /// Draws a sleek pill toggle switch with an animated-style thumb indicator.
+    /// Draws a sleek pill toggle switch with a crisp thumb indicator.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_toggle(
         &self,
@@ -523,6 +764,92 @@ impl D2dSurface {
             inner * 0.5,
             1.0,
             with_alpha(theme.border, 0.65),
+        );
+    }
+
+    /// Draws a rounded horizontal progress bar (`fraction` clamped to `0.0..=1.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_progress_bar(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fraction: f32,
+        fill_color: D2D1_COLOR_F,
+        theme: &ThemeColors,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let radius = h * 0.5;
+        let track = with_alpha(theme.surface, 0.9);
+        self.fill_rounded_rect(x, y, w, h, radius, track);
+        self.stroke_rounded_rect(x, y, w, h, radius, 1.0, with_alpha(theme.border, 0.6));
+
+        let frac = fraction.clamp(0.0, 1.0);
+        let fill_w = (w * frac).round();
+        if fill_w >= 2.0 {
+            self.fill_rounded_rect(x, y, fill_w, h, radius, fill_color);
+        }
+    }
+
+    /// Draws a bold section header label with a subtle divider underline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_section_header(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        theme: &ThemeColors,
+        font_size: f32,
+    ) {
+        self.draw_text(
+            text,
+            x,
+            y,
+            w,
+            (h - 4.0).max(1.0),
+            theme.font_family,
+            font_size,
+            true,
+            theme.accent,
+            TextAlign::Left,
+        );
+        let line_y = (y + h - 1.5).round() + 0.5;
+        self.draw_line(x, line_y, x + w, line_y, 1.0, with_alpha(theme.border, 0.55));
+    }
+
+    /// Draws a compact tinted status/category badge pill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_badge(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        badge_color: D2D1_COLOR_F,
+        theme: &ThemeColors,
+        font_size: f32,
+    ) {
+        let radius = h * 0.5;
+        let fill = blend_color(theme.surface, badge_color, 0.22);
+        self.fill_rounded_rect(x, y, w, h, radius, fill);
+        self.stroke_rounded_rect(x, y, w, h, radius, 1.0, with_alpha(badge_color, 0.75));
+        self.draw_text(
+            label,
+            x + 4.0,
+            y,
+            (w - 8.0).max(1.0),
+            h,
+            theme.font_family,
+            font_size,
+            true,
+            badge_color,
+            TextAlign::Center,
         );
     }
 
